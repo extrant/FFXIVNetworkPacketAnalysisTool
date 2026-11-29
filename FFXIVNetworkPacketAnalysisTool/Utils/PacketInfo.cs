@@ -3,38 +3,87 @@ using System.Runtime.InteropServices;
 
 namespace FFXIVNetworkPacketAnalysisTool.Utils
 {
+    public enum PacketChannel
+    {
+        Zone = 0,
+        Chat = 1,
+        Lobby = 2
+    }
+
     public enum PacketDirection
     {
         Send,    // 发包 UP
         Receive  // 收包 DOWN
     }
 
+    public enum SegmentType
+    {
+        /// An invalid segment.
+        None = 0x0,
+        /// Used to tell the server to setup a connection.
+        Setup = 0x1,
+        /// Used to tell the client that the server has setup their connection and it's ready to use.
+        Initialize = 0x2,
+        /// Used for everything interesting, e.g. game actions. Has it's own completely separate opcodes and structure.
+        Ipc = 0x3,
+        /// Sent to begin keep alives and needs a KeepAliveResponse.
+        KeepAliveRequest = 0x7,
+        /// Sent to respond to KeepAliveRequest.
+        KeepAliveResponse = 0x8,
+        /// Sent to the server which gives it the required phrase and key to communicate with the client.
+        SecuritySetup = 0x9,
+        /// Sent to the client to initialize and confirm the encryption key.
+        SecurityInitialize = 0xA
+    }
+
+
     public class PacketInfo
     {
+        public int PacketHeaderSize => Segment != SegmentType.Ipc ? 0
+            : Direction == PacketDirection.Send && Channel == PacketChannel.Zone ? 0x20 : 0x10;
+
+        public PacketChannel Channel { get; set; } = PacketChannel.Zone;
+
         public long SessionId { get; set; }
         public DateTime Timestamp { get; set; }
         public PacketDirection Direction { get; set; }
         public ushort Opcode { get; set; }
         public string OpcodeName { get; set; } = "Unknown";
-        public byte[] RawData { get; set; } = Array.Empty<byte>();
+        public byte[] RawData { get; set; } = [];
         public uint PacketLength { get; set; }
         public ushort Priority { get; set; } // 仅发包时使用
-        public uint TargetID { get; set; }    // 仅收包时使用
+        public uint SourceID { get; set; }
+        public uint TargetID { get; set; } // 仅收包时使用
+        public SegmentType Segment { get; set; } // 仅收包时使用
 
         // 用于UI显示的时间字符串
         public string TimeString => Timestamp.ToString("HH:mm:ss.fff");
 
         // 用于UI显示的方向字符串
-        public string DirectionString => Direction == PacketDirection.Send ? "发包 ↑" : "收包 ↓";
+        public string DirectionString => Direction == PacketDirection.Send ? "SEND ↑" : "RECV ↓";
+
+        public int PayloadLength => RawData == null ? 0 : Math.Max(0, RawData.Length - PacketHeaderSize);
+
+        public ReadOnlySpan<byte> GetPayloadData()
+        {
+            if (RawData == null || RawData.Length <= PacketHeaderSize)
+                return [];
+
+            return RawData.AsSpan(PacketHeaderSize);
+        }
 
         // 格式化的十六进制数据
-        public string GetHexDump()
+        public string GetHexDump(bool includeHeader = true)
         {
-            if (RawData == null || RawData.Length == 0)
+            var data = includeHeader
+                ? RawData.AsSpan()
+                : GetPayloadData();
+
+            if (data.Length == 0)
                 return "No data";
 
             var sb = new System.Text.StringBuilder();
-            for (int i = 0; i < RawData.Length; i += 16)
+            for (int i = 0; i < data.Length; i += 16)
             {
                 // 偏移地址
                 sb.AppendFormat("{0:X4}: ", i);
@@ -42,8 +91,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Utils
                 // 十六进制部分
                 for (int j = 0; j < 16; j++)
                 {
-                    if (i + j < RawData.Length)
-                        sb.AppendFormat("{0:X2} ", RawData[i + j]);
+                    if (i + j < data.Length)
+                        sb.AppendFormat("{0:X2} ", data[i + j]);
                     else
                         sb.Append("   ");
 
@@ -53,9 +102,9 @@ namespace FFXIVNetworkPacketAnalysisTool.Utils
                 sb.Append(" ");
 
                 // ASCII部分
-                for (int j = 0; j < 16 && i + j < RawData.Length; j++)
+                for (int j = 0; j < 16 && i + j < data.Length; j++)
                 {
-                    byte b = RawData[i + j];
+                    byte b = data[i + j];
                     sb.Append(b >= 32 && b < 127 ? (char)b : '.');
                 }
 

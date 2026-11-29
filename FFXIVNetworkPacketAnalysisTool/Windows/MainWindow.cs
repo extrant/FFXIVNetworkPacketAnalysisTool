@@ -12,7 +12,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Globalization;
 using System.Threading;
+using System.ComponentModel;
 using FFXIVNetworkPacketAnalysisTool.Utils;
 using FFXIVNetworkPacketAnalysisTool.PacketStructures;
 using System.Reflection;
@@ -22,45 +24,72 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 {
     public static class CoordinateConverter
     {
+        private const double CoordScale = 3.0518043 * 0.0099999998;
+        private const double HeadingScale = 0.009587526 * 0.0099999998;
+        private const double TwoPi = Math.PI * 2.0;
+
         /// <summary>
-        /// 将 Web 坐标系（ushort）转换为游戏内原始坐标（float）
-        /// 参考自 Python 代码中的 pos_web_to_raw 函数
-        /// </summary>
-        /// <param name="webCoord">Web 坐标值 (ushort)</param>
-        /// <returns>游戏内原始坐标 (float)</returns>
-        public static float PosWebToRaw(ushort webCoord)
+        public static float DecodeUShortCoord(ushort value)
         {
-            // 将 ushort 坐标转换为实际的游戏坐标
-            // FFXIV 中坐标通常是缩放后的值，需要除以适当的缩放因子
-            return webCoord / 1000f;
+            return (float)(value * CoordScale - 1000.0);
         }
 
         /// <summary>
-        /// 将方向值（ushort）转换为弧度
-        /// 参考自 Python 代码中的 dir_web_to_raw 函数
-        /// </summary>
-        /// <param name="webDir">Web 方向值 (ushort)</param>
-        /// <returns>弧度值 (float)</returns>
-        public static float DirWebToRaw(ushort webDir)
+        public static ushort EncodeUShortCoord(float coord)
         {
-            // FFXIV 中的方向通常是 0-65535 的无符号整数，表示 0-2π 的弧度
-            return (webDir * 2f * (float)Math.PI) / 65536f;
+            var raw = (int)Math.Round((coord + 1000.0) / CoordScale);
+
+            if (raw < 0)
+                raw = 0;
+            else if (raw > ushort.MaxValue)
+                raw = ushort.MaxValue;
+
+            return (ushort)raw;
         }
 
         /// <summary>
-        /// 从三个 ushort Web 坐标创建 Vector3
+        public static float DecodeUShortHeading(ushort heading)
+        {
+            return (float)(heading * HeadingScale - Math.PI);
+        }
+
+        /// <summary>
+        public static ushort EncodeUShortHeading(float heading)
+        {
+            var normalized = (heading + Math.PI) % TwoPi;
+            if (normalized < 0)
+                normalized += TwoPi;
+
+            var raw = (int)Math.Round(normalized / HeadingScale);
+            return (ushort)(raw & 0xFFFF);
+        }
+
+        public static float DirWebToRaw(ushort webDir) => DecodeUShortHeading(webDir);
+
+        public static ushort RawToPosWeb(float coord) => EncodeUShortCoord(coord);
+        public static ushort RawToDirWeb(float heading) => EncodeUShortHeading(heading);
+
+        public static ushort[] CreateWebCoordsFromPos(Vector3 pos)
+        {
+            return
+            [
+                EncodeUShortCoord(pos.X),
+                EncodeUShortCoord(pos.Y),
+                EncodeUShortCoord(pos.Z)
+            ];
+        }
+
+        /// <summary>
         /// </summary>
-        /// <param name="webCoords">ushort 坐标数组 (长度必须为3)</param>
-        /// <returns>Vector3 游戏坐标</returns>
         public static Vector3 CreatePosFromWebCoords(ushort[] webCoords)
         {
             if (webCoords == null || webCoords.Length < 3)
                 return Vector3.Zero;
 
             return new Vector3(
-                PosWebToRaw(webCoords[0]),
-                PosWebToRaw(webCoords[1]),
-                PosWebToRaw(webCoords[2])
+                DecodeUShortCoord(webCoords[0]),
+                DecodeUShortCoord(webCoords[1]),
+                DecodeUShortCoord(webCoords[2])
             );
         }
     }
@@ -70,34 +99,29 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         private Plugin Plugin;
         private NetRe NetRe => Plugin.MyNetRe;
 
-        // 会话管理
         private List<PacketSession> _sessions = new List<PacketSession>();
         private PacketSession _currentSession;
         private int _sessionCounter = 1;
-        private long _pendingSessionSwitch = 0; // 待切换的会话ID
+        private long _pendingSessionSwitch = 0;
 
-        // 控制状态
         private bool _isPaused = false;
 
-        // 选中的包 - 支持多选
         private PacketInfo? _selectedPacket = null;
         private int _selectedIndex = -1;
-        private HashSet<int> _selectedIndices = new HashSet<int>(); // 多选支持
-        private int _lastClickedIndex = -1; // Shift多选的起点
+        private HashSet<int> _selectedIndices = new HashSet<int>();
+        private int _lastClickedIndex = -1;
 
-        // UI 布局
         private float _leftPanelWidth = 600f;
         private float _splitterWidth = 8f;
         private bool _isDraggingSplitter = false;
 
-        // 过滤器
         private string _filterText = "";
+        private string _actorControlIdFilterText = "";
+        private string _saveLogStatusMessage = "";
+        private bool _saveLogStatusIsError = false;
+        private bool _showHexHeader = false;
 
-        // 缓存限制（从配置读取）
         private int MaxPacketsInSession => Plugin.Configuration.MaxPacketsPerSession;
-
-        // 包体结构体解析缓存
-        private Dictionary<string, Type?> _structTypeCache = new Dictionary<string, Type?>();
 
         public MainWindow(Plugin plugin, string goatImagePath)
             : base("FFXIV NPATool###FFXIVNetworkPacketAnalysisTool")
@@ -110,20 +134,15 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             Plugin = plugin;
 
-            // 创建第一个会话
-            _currentSession = new PacketSession(DateTime.Now.Ticks, $"会话 {_sessionCounter}");
+            _currentSession = new PacketSession(DateTime.Now.Ticks, $"Session {_sessionCounter}");
             _sessions.Add(_currentSession);
 
-            // 注意：不在构造函数中加载配置，因为 NetRe 可能还未初始化
-            // 配置会在第一次 Draw() 时加载
         }
 
         public void Dispose()
         {
-            // 保存设置到配置
             SaveSettingsToConfig();
 
-            // 清理所有会话
             foreach (var session in _sessions)
             {
                 session.Dispose();
@@ -148,30 +167,25 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             if (Plugin.MyNetRe == null)
                 return;
 
-            // 配置已经在使用时实时保存，这里只需要确保最终保存
             Plugin.Configuration.CaptureEnabled = Plugin.MyNetRe.CaptureEnabled;
             Plugin.Configuration.Save();
         }
 
         public override void Draw()
         {
-            // 首次运行时加载配置
             LoadSettingsFromConfig();
 
-            // 从队列中获取新包
             if (!_isPaused && _currentSession.IsActive)
             {
                 ProcessIncomingPackets();
             }
 
-            // 绘制会话标签页
             DrawSessionTabs();
             ImGui.Separator();
 
             DrawControlPanel();
             ImGui.Separator();
 
-            // 分栏布局：左侧包列表 + 右侧详细信息
             DrawSplitView();
         }
 
@@ -181,13 +195,12 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 return;
 
             int processedCount = 0;
-            while (Plugin.MyNetRe.PacketQueue.TryDequeue(out var packet) && processedCount < 100) // 每帧最多处理100个包
+            while (processedCount < 100 && Plugin.MyNetRe.PacketQueue.TryDequeue(out var packet))
             {
                 packet.SessionId = _currentSession.SessionId;
                 _currentSession.Packets.Add(packet);
                 processedCount++;
 
-                // 限制缓存大小
                 if (_currentSession.Packets.Count > MaxPacketsInSession)
                 {
                     _currentSession.Packets.RemoveAt(0);
@@ -199,31 +212,27 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         private void DrawSessionTabs()
         {
-            ImGui.Text("会话标签:");
+            ImGui.Text("Sessions:");
             ImGui.SameLine();
 
-            // 使用 AutoSelectTabToFitWidth 让标签页自动调整宽度
             if (ImGui.BeginTabBar("SessionTabs", ImGuiTabBarFlags.Reorderable | ImGuiTabBarFlags.FittingPolicyScroll | ImGuiTabBarFlags.AutoSelectNewTabs))
             {
                 for (int i = 0; i < _sessions.Count; i++)
                 {
                     var session = _sessions[i];
 
-                    // 活跃会话不显示关闭按钮
                     bool isOpen = !session.IsActive;
 
                     var tabFlags = ImGuiTabItemFlags.None;
                     if (session.IsActive)
-                        tabFlags |= ImGuiTabItemFlags.UnsavedDocument; // 活跃会话显示小点
+                        tabFlags |= ImGuiTabItemFlags.UnsavedDocument;
 
-                    // 如果需要切换到这个会话，设置 SetSelected 标志
                     if (_pendingSessionSwitch == session.SessionId)
                     {
                         tabFlags |= ImGuiTabItemFlags.SetSelected;
-                        _pendingSessionSwitch = 0; // 清除待切换标志
+                        _pendingSessionSwitch = 0;
                     }
 
-                    // 活跃会话使用 NoCloseWithMiddleMouseButton 防止中键关闭
                     if (session.IsActive)
                         tabFlags |= ImGuiTabItemFlags.NoCloseWithMiddleMouseButton;
 
@@ -233,7 +242,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     {
                         if (ImGui.BeginTabItem($"{session.GetDisplayName()}###Session{session.SessionId}", ref isOpen, tabFlags))
                         {
-                            // 切换到这个会话
                             if (_currentSession != session)
                             {
                                 _currentSession = session;
@@ -248,10 +256,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     }
                     else
                     {
-                        // 活跃会话不带关闭按钮
                         if (ImGui.BeginTabItem($"{session.GetDisplayName()}###Session{session.SessionId}", tabFlags))
                         {
-                            // 切换到这个会话
                             if (_currentSession != session)
                             {
                                 _currentSession = session;
@@ -265,13 +271,10 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                         }
                     }
 
-                    // 用户点击关闭按钮（只有非活跃会话才会触发）
                     if (!isOpen && !session.IsActive)
                     {
-                        // 如果只剩一个会话，不允许关闭
                         if (_sessions.Count > 1)
                         {
-                            // 如果关闭的是当前会话，切换到其他会话
                             if (_currentSession == session)
                             {
                                 int nextIndex = i > 0 ? i - 1 : 1;
@@ -282,10 +285,9 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                                 _lastClickedIndex = -1;
                             }
 
-                            // 清理并删除会话
                             session.Dispose();
                             _sessions.RemoveAt(i);
-                            break; // 退出循环，因为列表已被修改
+                            break;
                         }
                     }
                 }
@@ -296,19 +298,26 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         private void DrawControlPanel()
         {
-            ImGui.Text("控制面板");
+            int maxPackets = Plugin.Configuration.MaxPacketsPerSession;
+            ImGui.Text("Max packets per session");
+            ImGui.SameLine();
+            if (ImGui.SliderInt("##max_pkt_per_sess", ref maxPackets, 100, 10000))
+            {
+                Plugin.Configuration.MaxPacketsPerSession = maxPackets;
+                Plugin.Configuration.Save();
+            }
+
+            ImGui.Text("Controls");
             ImGui.SameLine();
 
-            // 暂停/继续按钮
-            if (ImGui.Button(_isPaused ? "继续" : "暂停"))
+            if (ImGui.Button(_isPaused ? "Resume" : "Pause"))
             {
                 _isPaused = !_isPaused;
             }
 
             ImGui.SameLine();
 
-            // 清空当前会话日志
-            if (ImGui.Button("清空日志"))
+            if (ImGui.Button("Clear Current"))
             {
                 _currentSession.Packets.Clear();
                 _selectedPacket = null;
@@ -319,19 +328,15 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             ImGui.SameLine();
 
-            // 新建会话
-            if (ImGui.Button("新建会话"))
+            if (ImGui.Button("New Session"))
             {
-                // 将当前会话设为非活跃
                 _currentSession.IsActive = false;
 
-                // 创建新会话
                 _sessionCounter++;
-                var newSession = new PacketSession(DateTime.Now.Ticks, $"会话 {_sessionCounter}");
+                var newSession = new PacketSession(DateTime.Now.Ticks, $"Session {_sessionCounter}");
                 _sessions.Add(newSession);
                 _currentSession = newSession;
 
-                // 标记需要切换到新会话
                 _pendingSessionSwitch = newSession.SessionId;
 
                 _selectedPacket = null;
@@ -342,17 +347,29 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             ImGui.SameLine();
 
-            // 删除选中的包
-            if (ImGui.Button("删除选中"))
+            if (ImGui.Button("Delete Selected"))
             {
                 DeleteSelectedPackets();
             }
 
             ImGui.SameLine();
 
-            // 自动滚动 - 使用配置（使用局部变量）
+            if (ImGui.Button("Save Log"))
+            {
+                SaveCurrentSessionLog();
+            }
+
+            ImGui.SameLine();
+
+            if (ImGui.Button("Open Log Dir"))
+            {
+                OpenLogDirectory();
+            }
+
+            ImGui.SameLine();
+
             bool autoScroll = Plugin.Configuration.AutoScroll;
-            if (ImGui.Checkbox("自动滚动", ref autoScroll))
+            if (ImGui.Checkbox("Auto Scroll", ref autoScroll))
             {
                 Plugin.Configuration.AutoScroll = autoScroll;
                 Plugin.Configuration.Save();
@@ -360,9 +377,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             ImGui.SameLine();
 
-            // 启用捕获 - 使用配置（使用局部变量）
             bool captureEnabled = Plugin.Configuration.CaptureEnabled;
-            if (ImGui.Checkbox("启用捕获", ref captureEnabled))
+            if (ImGui.Checkbox("Capture Enabled", ref captureEnabled))
             {
                 Plugin.Configuration.CaptureEnabled = captureEnabled;
                 if (Plugin.MyNetRe != null)
@@ -373,22 +389,19 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             }
 
             ImGui.SameLine();
-            ImGui.Text($"| 总计: {_currentSession.Packets.Count} 包");
+            ImGui.Text($"| Packets: {_currentSession.Packets.Count}");
             if (_selectedIndices.Count > 0)
             {
                 ImGui.SameLine();
-                ImGui.TextColored(new Vector4(1f, 0.5f, 0.2f, 1f), $"| 已选: {_selectedIndices.Count}");
+                ImGui.TextColored(new Vector4(1f, 0.5f, 0.2f, 1f), $"| Selected: {_selectedIndices.Count}");
             }
 
-            // 过滤器
-            ImGui.SetNextItemWidth(200);
-            ImGui.InputTextWithHint("##filter", "搜索 Opcode...", ref _filterText, 128);
+            ImGui.InputTextWithHint("##filter", "Filter Channel / Opcode / TargetID...", ref _filterText, 128);
 
             ImGui.SameLine();
 
-            // 发包过滤 - 使用配置（使用局部变量）
             bool showSendPackets = Plugin.Configuration.ShowSendPackets;
-            if (ImGui.Checkbox("发包", ref showSendPackets))
+            if (ImGui.Checkbox("Show Send", ref showSendPackets))
             {
                 Plugin.Configuration.ShowSendPackets = showSendPackets;
                 Plugin.Configuration.Save();
@@ -396,9 +409,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             ImGui.SameLine();
 
-            // 收包过滤 - 使用配置（使用局部变量）
             bool showReceivePackets = Plugin.Configuration.ShowReceivePackets;
-            if (ImGui.Checkbox("收包", ref showReceivePackets))
+            if (ImGui.Checkbox("Show Receive", ref showReceivePackets))
             {
                 Plugin.Configuration.ShowReceivePackets = showReceivePackets;
                 Plugin.Configuration.Save();
@@ -406,12 +418,52 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             ImGui.SameLine();
 
-            // 仅已知Opcode - 使用配置（使用局部变量）
             bool showOnlyKnownOpcodes = Plugin.Configuration.ShowOnlyKnownOpcodes;
-            if (ImGui.Checkbox("仅已知Opcode", ref showOnlyKnownOpcodes))
+            if (ImGui.Checkbox("Show Only Known Opcodes", ref showOnlyKnownOpcodes))
             {
                 Plugin.Configuration.ShowOnlyKnownOpcodes = showOnlyKnownOpcodes;
                 Plugin.Configuration.Save();
+            }
+
+            var showZone = Plugin.Configuration.ShowZonePackets;
+            var showChat = Plugin.Configuration.ShowChatPackets;
+            var showLobby = Plugin.Configuration.ShowLobbyPackets;
+            var channelFilterChanged = ImGui.Checkbox("Zone", ref showZone);
+            ImGui.SameLine();
+            channelFilterChanged |= ImGui.Checkbox("Chat", ref showChat);
+            ImGui.SameLine();
+            channelFilterChanged |= ImGui.Checkbox("Lobby", ref showLobby);
+            if (channelFilterChanged)
+            {
+                Plugin.Configuration.ShowZonePackets = showZone;
+                Plugin.Configuration.ShowChatPackets = showChat;
+                Plugin.Configuration.ShowLobbyPackets = showLobby;
+                Plugin.Configuration.Save();
+                _selectedIndices.Clear();
+                _lastClickedIndex = -1;
+            }
+
+            ImGui.InputTextWithHint("##actorControlIdFilter", "Filter ActorControl Id...", ref _actorControlIdFilterText, 128);
+
+            var logSendPacketOpcodeFilter = Plugin.Configuration.LogSendPacketOpcodeFilter;
+            if (ImGui.InputTextWithHint("##sendStackOpcodeFilter", "Trace Zone Client Opcode callees...", ref logSendPacketOpcodeFilter, 32))
+            {
+                Plugin.Configuration.LogSendPacketOpcodeFilter = logSendPacketOpcodeFilter.Trim();
+                Plugin.Configuration.Save();
+            }
+            ImGui.SameLine();
+            bool logSendPacketNativeCallstack = Plugin.Configuration.LogSendPacketNativeCallstack;
+            if (ImGui.Checkbox("Log Zone Send Native Stack", ref logSendPacketNativeCallstack))
+            {
+                Plugin.Configuration.LogSendPacketNativeCallstack = logSendPacketNativeCallstack;
+                Plugin.Configuration.Save();
+            }
+
+            if (!string.IsNullOrWhiteSpace(_saveLogStatusMessage))
+            {
+                ImGui.TextColored(
+                    _saveLogStatusIsError ? new Vector4(1f, 0.4f, 0.4f, 1f) : new Vector4(0.4f, 0.9f, 0.4f, 1f),
+                    _saveLogStatusMessage);
             }
         }
 
@@ -420,10 +472,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             if (_selectedIndices.Count == 0)
                 return;
 
-            // 获取过滤后的包列表
             var filteredPackets = GetFilteredPackets();
 
-            // 收集要删除的包
             var packetsToDelete = new List<PacketInfo>();
             foreach (var index in _selectedIndices.OrderBy(x => x))
             {
@@ -433,13 +483,11 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 }
             }
 
-            // 从当前会话中删除
             foreach (var packet in packetsToDelete)
             {
                 _currentSession.Packets.Remove(packet);
             }
 
-            // 清空选择
             _selectedPacket = null;
             _selectedIndex = -1;
             _selectedIndices.Clear();
@@ -450,19 +498,16 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         {
             var availableRegion = ImGui.GetContentRegionAvail();
 
-            // 左侧包列表
             ImGui.BeginChild("PacketListPanel", new Vector2(_leftPanelWidth, availableRegion.Y), true);
             DrawPacketList();
             ImGui.EndChild();
 
             ImGui.SameLine();
 
-            // 分隔条
             DrawSplitter(availableRegion.Y);
 
             ImGui.SameLine();
 
-            // 右侧详细信息
             var rightPanelWidth = availableRegion.X - _leftPanelWidth - _splitterWidth;
             ImGui.BeginChild("PacketDetailPanel", new Vector2(rightPanelWidth, availableRegion.Y), true);
             DrawPacketDetail();
@@ -490,7 +535,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 }
             }
 
-            // 绘制分隔线
             var drawList = ImGui.GetWindowDrawList();
             drawList.AddRectFilled(
                 splitterPos,
@@ -501,21 +545,21 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         private void DrawPacketList()
         {
-            ImGui.Text("包列表 (时间轴)");
+            ImGui.Text("Packet List (Time Order)");
             ImGui.Separator();
 
-            // 表头
-            if (ImGui.BeginTable("PacketTable", 5, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable))
+            if (ImGui.BeginTable("PacketTable", 7, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable))
             {
-                ImGui.TableSetupColumn("时间", ImGuiTableColumnFlags.WidthFixed, 100f);
-                ImGui.TableSetupColumn("方向", ImGuiTableColumnFlags.WidthFixed, 60f);
+                ImGui.TableSetupColumn("SegType", ImGuiTableColumnFlags.WidthFixed, 50f);
+                ImGui.TableSetupColumn("Channel", ImGuiTableColumnFlags.WidthFixed, 55f);
+                ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 100f);
+                ImGui.TableSetupColumn("Dir", ImGuiTableColumnFlags.WidthFixed, 60f);
                 ImGui.TableSetupColumn("Opcode", ImGuiTableColumnFlags.WidthFixed, 70f);
-                ImGui.TableSetupColumn("名称", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("长度(以结构体大小为准)", ImGuiTableColumnFlags.WidthFixed, 60f);
+                ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Length", ImGuiTableColumnFlags.WidthFixed, 60f);
                 ImGui.TableSetupScrollFreeze(0, 1);
                 ImGui.TableHeadersRow();
 
-                // 过滤后的包列表
                 var filteredPackets = GetFilteredPackets();
 
                 for (int i = 0; i < filteredPackets.Count; i++)
@@ -525,20 +569,16 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     ImGui.TableNextRow();
                     ImGui.TableNextColumn();
 
-                    // 可选择的行 - 支持多选
                     bool isSelected = _selectedIndices.Contains(i);
                     var rowColor = packet.Direction == PacketDirection.Send
-                        ? new Vector4(0.2f, 0.3f, 0.5f, 0.3f)  // 发包：蓝色
-                        : new Vector4(0.3f, 0.5f, 0.2f, 0.3f); // 收包：绿色
+                        ? new Vector4(0.2f, 0.3f, 0.5f, 0.3f)
+                        : new Vector4(0.3f, 0.5f, 0.2f, 0.3f);
 
-                    // 设置行背景色
                     if (isSelected)
                     {
-                        // 选中项：鲜红色背景
                         ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(new Vector4(0.85f, 0.1f, 0.1f, 1.0f)));
                         ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, ImGui.GetColorU32(new Vector4(0.85f, 0.1f, 0.1f, 1.0f)));
 
-                        // 推送选中样式，使用更鲜艳的红色
                         ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0.9f, 0.1f, 0.1f, 1.0f));
                         ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(1.0f, 0.2f, 0.2f, 1.0f));
                         ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.95f, 0.15f, 0.15f, 1.0f));
@@ -554,7 +594,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
                         if (io.KeyShift && _lastClickedIndex >= 0)
                         {
-                            // Shift多选：选择范围
                             int start = Math.Min(_lastClickedIndex, i);
                             int end = Math.Max(_lastClickedIndex, i);
 
@@ -565,7 +604,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                         }
                         else if (io.KeyCtrl)
                         {
-                            // Ctrl多选：切换选择状态
                             if (_selectedIndices.Contains(i))
                                 _selectedIndices.Remove(i);
                             else
@@ -573,7 +611,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                         }
                         else
                         {
-                            // 单选：清空其他选择
                             _selectedIndices.Clear();
                             _selectedIndices.Add(i);
                         }
@@ -583,7 +620,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                         _selectedIndex = i;
                     }
 
-                    // 右键菜单：删除单个包
                     if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
                     {
                         ImGui.OpenPopup($"PacketContextMenu{i}");
@@ -591,12 +627,7 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
                     if (ImGui.BeginPopup($"PacketContextMenu{i}"))
                     {
-                        if (ImGui.MenuItem("重发此包"))
-                        {
-                            OpenResendWindow(packet);
-                        }
-
-                        if (ImGui.MenuItem("删除此包"))
+                        if (ImGui.MenuItem("Delete Packet"))
                         {
                             _currentSession.Packets.Remove(packet);
                             _selectedIndices.Remove(i);
@@ -611,6 +642,12 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     }
 
                     ImGui.SameLine();
+                    ImGui.Text(packet.Segment.ToString());
+
+                    ImGui.TableNextColumn();
+                    ImGui.Text(packet.Channel.ToString());
+
+                    ImGui.TableNextColumn();
                     ImGui.Text(packet.TimeString);
 
                     ImGui.TableNextColumn();
@@ -623,16 +660,14 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     ImGui.Text(packet.OpcodeName);
 
                     ImGui.TableNextColumn();
-                    ImGui.Text($"{packet.PacketLength}");
+                    ImGui.Text($"{packet.PayloadLength}");
 
-                    // 如果是选中项，弹出之前推送的样式
                     if (isSelected)
                     {
                         ImGui.PopStyleColor(3);
                     }
                 }
 
-                // 自动滚动到底部
                 if (Plugin.Configuration.AutoScroll && filteredPackets.Count > 0)
                 {
                     ImGui.SetScrollHereY(1.0f);
@@ -646,70 +681,313 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         {
             return _currentSession.Packets.Where(p =>
             {
-                // 方向过滤 - 使用配置
+                if (p.Channel == PacketChannel.Zone && !Plugin.Configuration.ShowZonePackets ||
+                    p.Channel == PacketChannel.Chat && !Plugin.Configuration.ShowChatPackets ||
+                    p.Channel == PacketChannel.Lobby && !Plugin.Configuration.ShowLobbyPackets)
+                    return false;
+
                 if (p.Direction == PacketDirection.Send && !Plugin.Configuration.ShowSendPackets)
                     return false;
                 if (p.Direction == PacketDirection.Receive && !Plugin.Configuration.ShowReceivePackets)
                     return false;
 
-                // 仅显示已知Opcode - 使用配置
                 if (Plugin.Configuration.ShowOnlyKnownOpcodes && p.OpcodeName == "Unknown")
                     return false;
 
-                // 文本过滤
+                if (!string.IsNullOrWhiteSpace(_actorControlIdFilterText) &&
+                    !MatchesActorControlIdFilter(p, _actorControlIdFilterText))
+                {
+                    return false;
+                }
+
                 if (!string.IsNullOrWhiteSpace(_filterText))
                 {
-                    return p.OpcodeName.Contains(_filterText, StringComparison.OrdinalIgnoreCase) ||
-                           p.Opcode.ToString("X4").Contains(_filterText, StringComparison.OrdinalIgnoreCase);
+                    return MatchesPacketFilter(p, _filterText);
                 }
 
                 return true;
             }).ToList();
         }
 
+        private static bool MatchesPacketFilter(PacketInfo packet, string filterText)
+        {
+            var tokens = filterText
+                .Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            if (tokens.Length == 0)
+                return true;
+
+            bool hasIncludeToken = false;
+            bool matchedIncludeToken = false;
+
+            foreach (var token in tokens)
+            {
+                var isExclude = token.StartsWith('!');
+                var term = isExclude ? token[1..].Trim() : token;
+                if (term.Length == 0)
+                    continue;
+
+                var matches = MatchesPacketFilterToken(packet, term);
+                if (isExclude)
+                {
+                    if (matches)
+                        return false;
+
+                    continue;
+                }
+
+                hasIncludeToken = true;
+                if (matches)
+                    matchedIncludeToken = true;
+            }
+
+            return !hasIncludeToken || matchedIncludeToken;
+        }
+
+        private static bool MatchesPacketFilterToken(PacketInfo packet, string keyword)
+        {
+            var keywordNoPrefix = keyword.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                ? keyword[2..]
+                : keyword;
+
+            if (packet.Channel.ToString().Equals(keyword, StringComparison.OrdinalIgnoreCase) ||
+                packet.OpcodeName.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+                packet.Opcode.ToString("X4").Contains(keywordNoPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (packet.TargetID.ToString("X8").Contains(keywordNoPrefix, StringComparison.OrdinalIgnoreCase) ||
+                packet.TargetID.ToString().Contains(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return TryParseUnsignedIntKeyword(keyword, out var targetId) && packet.TargetID == targetId;
+        }
+
+        private void SaveCurrentSessionLog()
+        {
+            try
+            {
+                var safeSessionName = string.Concat(_currentSession.SessionName.Select(ch =>
+                    Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
+                var fileName = $"{safeSessionName}_{DateTime.Now:yyyyMMdd_HHmmss}.log";
+                var filePath = Path.Combine(GetLogDirectoryPath(), fileName);
+
+                File.WriteAllLines(filePath, _currentSession.Packets.Select(FormatPacketLogLine));
+
+                _saveLogStatusIsError = false;
+                _saveLogStatusMessage = $"Saved {_currentSession.Packets.Count} packets to {filePath}";
+            }
+            catch (Exception ex)
+            {
+                _saveLogStatusIsError = true;
+                _saveLogStatusMessage = $"Save failed: {ex.Message}";
+            }
+        }
+
+        private void OpenLogDirectory()
+        {
+            try
+            {
+                var logDirectory = GetLogDirectoryPath();
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = logDirectory,
+                    UseShellExecute = true
+                });
+
+                _saveLogStatusIsError = false;
+                _saveLogStatusMessage = $"Opened log directory: {logDirectory}";
+            }
+            catch (Win32Exception ex)
+            {
+                _saveLogStatusIsError = true;
+                _saveLogStatusMessage = $"Open log dir failed: {ex.Message}";
+            }
+            catch (Exception ex)
+            {
+                _saveLogStatusIsError = true;
+                _saveLogStatusMessage = $"Open log dir failed: {ex.Message}";
+            }
+        }
+
+        private string GetLogDirectoryPath()
+        {
+            var configDirectory = Plugin.PluginInterface.ConfigFile.Directory?.FullName;
+            if (string.IsNullOrWhiteSpace(configDirectory))
+                throw new InvalidOperationException("Config directory unavailable.");
+
+            var logDirectory = Path.Combine(configDirectory, "packet-logs");
+            Directory.CreateDirectory(logDirectory);
+            return logDirectory;
+        }
+
+        private static string FormatPacketLogLine(PacketInfo packet)
+        {
+            var direction = packet.Direction == PacketDirection.Send ? "SEND" : "RECV";
+            var payload = packet.GetPayloadData().ToArray();
+            var payloadLength = payload.Length;
+            var rawHex = payload.Length == 0
+                ? string.Empty
+                : Convert.ToHexString(payload);
+            var sourceTarget = (packet.SourceID, packet.TargetID);
+
+            var opcodeName = string.IsNullOrWhiteSpace(packet.OpcodeName) || packet.OpcodeName == "Unknown"
+                                 ? "unnamed"
+                                 : packet.OpcodeName;
+
+            return string.Join("|",
+                packet.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                packet.Channel,
+                packet.Segment,
+                direction,
+                $"0x{packet.Opcode:X4}",
+                opcodeName,
+                payloadLength.ToString(CultureInfo.InvariantCulture),
+                $"0x{sourceTarget.SourceID:X8}",
+                $"0x{sourceTarget.TargetID:X8}",
+                rawHex);
+        }
+
+        private static bool MatchesActorControlIdFilter(PacketInfo packet, string filterText)
+        {
+            if (!IsActorControlOpcode(packet.OpcodeName))
+                return false;
+
+            if (!TryGetActorControlId(packet, out var actorControlId))
+                return false;
+
+            var keyword = filterText.Trim();
+            if (keyword.Length == 0)
+                return true;
+
+            var enumName = Enum.GetName(typeof(ActorControlId), (ActorControlId)actorControlId);
+
+            foreach (var token in keyword.Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (TryParseUnsignedShortKeyword(token, out var parsedId))
+                {
+                    if (parsedId == actorControlId)
+                        return true;
+
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(enumName) &&
+                    enumName.Contains(token, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryParseUnsignedIntKeyword(string keyword, out uint value)
+        {
+            value = 0;
+            if (string.IsNullOrWhiteSpace(keyword))
+                return false;
+
+            keyword = keyword.Trim();
+            if (keyword.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return uint.TryParse(keyword[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+            }
+
+            if (uint.TryParse(keyword, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+            {
+                return true;
+            }
+
+            return uint.TryParse(keyword, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+        }
+
+        private static bool TryParseUnsignedShortKeyword(string keyword, out ushort value)
+        {
+            value = 0;
+            if (string.IsNullOrWhiteSpace(keyword))
+                return false;
+
+            keyword = keyword.Trim();
+            if (keyword.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return ushort.TryParse(keyword[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+            }
+
+            if (ushort.TryParse(keyword, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+            {
+                return true;
+            }
+
+            return ushort.TryParse(keyword, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+        }
+
+        private static bool IsActorControlOpcode(string opcodeName)
+        {
+            return opcodeName == "ActorControl" ||
+                   opcodeName == "ActorControlSelf" ||
+                   opcodeName == "ActorControlTarget" ||
+                   opcodeName == "DOWN_ActorControl" ||
+                   opcodeName == "DOWN_ActorControlSelf" ||
+                   opcodeName == "DOWN_ActorControlTarget";
+        }
+
+        private static bool TryGetActorControlId(PacketInfo packet, out ushort actorControlId)
+        {
+            actorControlId = 0;
+
+            const int packetHeaderSize = 0x20;
+            if (packet.RawData == null || packet.RawData.Length < packetHeaderSize + sizeof(ushort))
+                return false;
+
+            actorControlId = BitConverter.ToUInt16(packet.RawData, packetHeaderSize);
+            return true;
+        }
+
         private void DrawPacketDetail()
         {
             if (_selectedPacket == null)
             {
-                ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1f), "请从左侧列表选择一个包以查看详细信息");
+                ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1f), "Select a packet from the left list to view details.");
                 return;
             }
 
             var packet = _selectedPacket;
 
-            ImGui.Text($"包详细信息 - {packet.OpcodeName}");
+            ImGui.Text($"Packet Detail - {packet.OpcodeName}");
             ImGui.Separator();
 
-            // 基本信息
-            ImGui.Text($"时间: {packet.Timestamp:yyyy-MM-dd HH:mm:ss.fff}");
-            ImGui.Text($"方向: {packet.DirectionString}");
+            ImGui.Text($"Time: {packet.Timestamp:yyyy-MM-dd HH:mm:ss.fff}");
+            ImGui.Text($"Direction: {packet.DirectionString}");
+            ImGui.Text($"Channel: {packet.Channel}");
             ImGui.Text($"Opcode: 0x{packet.Opcode:X4} ({packet.Opcode})");
-            ImGui.Text($"名称: {packet.OpcodeName}");
-            ImGui.Text($"长度: {packet.PacketLength} 字节");
+            ImGui.Text($"OpcodeName: {packet.OpcodeName}");
+            ImGui.Text($"Length: {packet.PayloadLength} bytes (0x{packet.PayloadLength:X} bytes)");
+            ImGui.Text($"Length (with IPC): {packet.PacketLength} bytes (0x{packet.PacketLength:X} bytes)");
 
             if (packet.Direction == PacketDirection.Send)
             {
-                ImGui.Text($"优先级: {packet.Priority}");
+                ImGui.Text($"Priority: {packet.Priority}");
             }
             else
             {
-                ImGui.Text($"目标ID: 0x{packet.TargetID:X8}");
+                ImGui.Text($"TargetID: 0x{packet.TargetID:X8}");
             }
 
             ImGui.Separator();
 
-            // Tab 面板
             if (ImGui.BeginTabBar("PacketDetailTabs"))
             {
-                // 十六进制视图
-                if (ImGui.BeginTabItem("十六进制数据"))
+                if (ImGui.BeginTabItem("Hex"))
                 {
                     DrawHexView(packet);
                     ImGui.EndTabItem();
                 }
 
-                // 结构体解析视图
-                if (ImGui.BeginTabItem("结构体解析"))
+                if (ImGui.BeginTabItem("Struct"))
                 {
                     DrawStructView(packet);
                     ImGui.EndTabItem();
@@ -721,114 +999,125 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         private void DrawHexView(PacketInfo packet)
         {
-            var hexDump = packet.GetHexDump();
+            ImGui.Checkbox("Show Header", ref _showHexHeader);
+
+            var hexDump = packet.GetHexDump(_showHexHeader);
+            var rawBytes = _showHexHeader
+                ? packet.RawData
+                : packet.GetPayloadData().ToArray();
 
             ImGui.BeginChild("HexDumpChild", new Vector2(0, -30), true, ImGuiWindowFlags.HorizontalScrollbar);
-            ImGui.PushFont(ImGui.GetIO().Fonts.Fonts[0]); // 使用等宽字体
+            ImGui.PushFont(ImGui.GetIO().Fonts.Fonts[0]);
             ImGui.TextUnformatted(hexDump);
             ImGui.PopFont();
             ImGui.EndChild();
 
-            // 复制按钮
-            if (ImGui.Button("复制十六进制数据"))
+            if (ImGui.Button("Copy Hex Dump"))
             {
                 ImGui.SetClipboardText(hexDump);
             }
 
             ImGui.SameLine();
 
-            if (ImGui.Button("复制原始字节 (C# byte[])"))
+            if (ImGui.Button("Copy as C# byte[]"))
             {
                 var byteArrayStr = "byte[] data = new byte[] { " +
-                    string.Join(", ", packet.RawData.Select(b => $"0x{b:X2}")) + " };";
+                    string.Join(", ", rawBytes.Select(b => $"0x{b:X2}")) + " };";
                 ImGui.SetClipboardText(byteArrayStr);
             }
         }
 
         private void DrawStructView(PacketInfo packet)
         {
-            // 动态查找结构体
             var structType = FindStructType(packet.OpcodeName);
 
             if (structType == null)
             {
-                ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), $"未找到对应的结构体定义: {packet.OpcodeName}");
-                ImGui.Text("请确保已经定义了对应的结构体，例如：");
+                ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), $"No struct type found: {packet.OpcodeName}");
+                ImGui.Text("No struct mapping found for this opcode.");
                 ImGui.TextWrapped($"[StructLayout(LayoutKind.Explicit, Size = 0x...)]\npublic unsafe struct {packet.OpcodeName}\n{{\n    [FieldOffset(0x00)] public ushort Field1;\n    // ...\n}}");
                 return;
             }
 
-            // 收包数据前有 0x20 (32) 字节的包头，发包前有 0x10 (16) 字节的包头，需要跳过
-            const int RECEIVE_PACKET_HEADER_SIZE = 0x20;
-            const int SEND_PACKET_HEADER_SIZE = 0x20;
-            int headerOffset = packet.Direction == PacketDirection.Receive ? RECEIVE_PACKET_HEADER_SIZE : SEND_PACKET_HEADER_SIZE;
+            int headerOffset = packet.PacketHeaderSize;
 
-            // 显示结构体信息（带颜色）
-            ImGui.TextColored(new Vector4(0.4f, 0.8f, 0.4f, 1f), $"✓ 找到结构体: {structType.Name}");
+            ImGui.TextColored(new Vector4(0.4f, 0.8f, 0.4f, 1f), $"Struct Found: {structType.Name}");
             ImGui.SameLine();
-            ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), $"收包结构体不能保证正确性，如有差异请手动调整结构体。");
-            ImGui.Text($"结构体大小: {Marshal.SizeOf(structType)} 字节");
+            ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), "Struct display may be inaccurate for receive packets; adjust manually if needed.");
+            ImGui.Text($"Struct size: {Marshal.SizeOf(structType)} bytes");
             if (headerOffset > 0)
             {
-                string directionStr = packet.Direction == PacketDirection.Receive ? "收包" : "发包";
-                ImGui.TextColored(new Vector4(0.7f, 0.7f, 1f, 1f), $"{directionStr}包头偏移: +0x{headerOffset:X2} ({headerOffset}) 字节");
+                string directionStr = packet.Direction == PacketDirection.Receive ? "Recv" : "Send";
+                ImGui.TextColored(new Vector4(0.7f, 0.7f, 1f, 1f), $"{directionStr} header offset: +0x{headerOffset:X2} ({headerOffset}) bytes");
             }
 
             ImGui.Spacing();
             ImGui.Separator();
             ImGui.Spacing();
 
-            // 解析字段
-            var fields = structType.GetFields(BindingFlags.Public | BindingFlags.Instance)
-                .Where(f => f.GetCustomAttribute<FieldOffsetAttribute>() != null)
-                .OrderBy(f => f.GetCustomAttribute<FieldOffsetAttribute>()!.Value)
-                .ToList();
+            var fields = PacketFieldFlattener.Flatten(structType);
 
             if (fields.Count == 0)
             {
-                ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), "结构体中没有定义字段");
+                ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), "No fields defined in struct.");
                 return;
             }
 
-            ImGui.Text($"字段总数: {fields.Count}");
+            ImGui.Text($"Field Count: {fields.Count}");
             ImGui.Spacing();
 
             ImGui.BeginChild("StructFieldsChild", new Vector2(0, 0), true);
 
-            // 推送表格样式，增加行间距和内边距
             ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, new Vector2(8f, 6f));
             ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 4f));
 
             if (ImGui.BeginTable("StructFields", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable))
             {
-                ImGui.TableSetupColumn("偏移", ImGuiTableColumnFlags.WidthFixed, 80f);
-                ImGui.TableSetupColumn("字段名", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("类型", ImGuiTableColumnFlags.WidthFixed, 120f);
-                ImGui.TableSetupColumn("值", ImGuiTableColumnFlags.WidthFixed, 180f);
+                ImGui.TableSetupColumn("Offset", ImGuiTableColumnFlags.WidthFixed, 80f);
+                ImGui.TableSetupColumn("Field", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 120f);
+                ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthFixed, 180f);
                 ImGui.TableHeadersRow();
 
-                foreach (var field in fields)
+                foreach (var entry in fields)
                 {
-                    var offsetAttr = field.GetCustomAttribute<FieldOffsetAttribute>()!;
-                    var offset = offsetAttr.Value;
+                    var field = entry.Field;
+                    var offset = entry.Offset;
 
                     ImGui.TableNextRow();
                     ImGui.TableNextColumn();
                     ImGui.Text($"0x{offset:X2}");
 
                     ImGui.TableNextColumn();
-                    ImGui.Text(field.Name);
+                    ImGui.Text(entry.Path);
 
                     ImGui.TableNextColumn();
                     ImGui.Text(field.FieldType.Name);
 
                     ImGui.TableNextColumn();
 
-                    // 尝试读取值（收包需要加上包头偏移）
                     try
                     {
+                        var lowerFieldName = field.Name.ToLowerInvariant();
+                        var fieldOffset = offset + headerOffset;
+
+                        if (PacketFieldFlattener.IsFixedArrayLike(field.FieldType))
+                        {
+                            var displayValue = ReadFieldValue(packet.RawData, fieldOffset, field.FieldType, field.Name, structType);
+                            ImGui.Text(displayValue);
+                            continue;
+                        }
+
                         var k = ReadFieldValue(field.FieldType, packet.RawData, offset + headerOffset);
-                        // 一般来说只有枚举需要原始数据
+
+                        if (field.FieldType == typeof(ushort) && lowerFieldName.Contains("facing"))
+                        {
+                            var rawFacing = (ushort)k;
+                            var decodedFacing = CoordinateConverter.DecodeUShortHeading(rawFacing);
+                            ImGui.Text($"0x{rawFacing:X4} ({decodedFacing:F6} rad)");
+                            continue;
+                        }
+
                         if (field.FieldType.IsEnum)
                         {
                             var name = Enum.GetName(field.FieldType, k) ?? k.ToString();
@@ -836,13 +1125,15 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                             var numeric = Convert.ChangeType(k, underlying);
                             ImGui.Text($"{name} ({numeric})");
                         }
+                        else if (TryFormatWrapperDisplayValue(k, field.FieldType, out var wrapperDisplay))
+                        {
+                            ImGui.Text(wrapperDisplay);
+                        }
                         else
                         {
                             ImGui.Text(k.ToString());
                         }
 
-                        // 这里去掉读取类型了
-                        // var value = ReadFieldValue(packet.RawData, offset + headerOffset, field.FieldType, field.Name, structType, fields);
 
                     }
                     catch (Exception e)
@@ -854,7 +1145,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 ImGui.EndTable();
             }
 
-            // 恢复表格样式
             ImGui.PopStyleVar(2);
 
             ImGui.EndChild();
@@ -863,7 +1153,7 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         public static object ReadFieldValue(Type type, byte[] data, int offset)
         {
-            if (offset >= data.Length) return "超出范围";
+            if (offset >= data.Length) return "Out of range";
             var method = typeof(StructConverter)
                          .GetMethod(nameof(StructConverter.FromBytesGeneric), BindingFlags.Static | BindingFlags.Public)
                          ?.MakeGenericMethod(type);
@@ -882,70 +1172,113 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         private Type? FindStructType(string opcodeName)
         {
-            // 检查缓存
-            if (_structTypeCache.TryGetValue(opcodeName, out var cachedType))
-                return cachedType;
-
-            try
+            var result = PacketStructResolver.Resolve(opcodeName);
+            if (result.Type != null)
             {
-                // 在当前程序集中查找
-                var assembly = Assembly.GetExecutingAssembly();
-                var types = assembly.GetTypes();
+                return result.Type;
+            }
 
-                Plugin.Log.Debug($"[结构体查找] 开始查找: {opcodeName}, 程序集中共有 {types.Length} 个类型");
+            return null;
+        }
 
-                foreach (var type in types)
+        private static bool TryFormatWrapperDisplayValue(object value, Type wrapperType, out string display)
+        {
+            display = string.Empty;
+            if (value == null || !wrapperType.IsValueType || wrapperType.IsPrimitive || wrapperType.IsEnum)
+                return false;
+
+            if (!TryExtractWrapperNumericValue(value, wrapperType, out var numericValue, out var numericType))
+                return false;
+
+            display = numericType switch
+            {
+                _ when numericType == typeof(byte) => $"0x{(byte)numericValue:X2}",
+                _ when numericType == typeof(ushort) => $"0x{(ushort)numericValue:X4}",
+                _ when numericType == typeof(uint) => $"0x{(uint)numericValue:X8}",
+                _ when numericType == typeof(ulong) => $"0x{(ulong)numericValue:X16}",
+                _ when numericType == typeof(short) => ((short)numericValue).ToString(CultureInfo.InvariantCulture),
+                _ when numericType == typeof(int) => ((int)numericValue).ToString(CultureInfo.InvariantCulture),
+                _ when numericType == typeof(long) => ((long)numericValue).ToString(CultureInfo.InvariantCulture),
+                _ when numericType == typeof(float) => ((float)numericValue).ToString("F6", CultureInfo.InvariantCulture),
+                _ when numericType == typeof(double) => ((double)numericValue).ToString("F6", CultureInfo.InvariantCulture),
+                _ when numericType == typeof(nint) => $"0x{(nint)numericValue:X}",
+                _ when numericType == typeof(IntPtr) => $"0x{(nint)numericValue:X}",
+                _ => numericValue.ToString() ?? string.Empty
+            };
+            return true;
+        }
+
+        private static bool TryExtractWrapperNumericValue(object value, Type wrapperType, out object numericValue, out Type numericType)
+        {
+            numericValue = default!;
+            numericType = typeof(void);
+
+            var fields = wrapperType
+                .GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                .Where(f => !f.IsStatic && IsSupportedNumericType(f.FieldType))
+                .ToList();
+
+            if (fields.Count == 1)
+            {
+                var fieldValue = fields[0].GetValue(value);
+                if (fieldValue != null)
                 {
-                    // 详细记录匹配过程
-                    if (type.Name == opcodeName)
+                    numericType = fields[0].FieldType;
+                    numericValue = fieldValue;
+                    return true;
+                }
+            }
+
+            var props = wrapperType
+                .GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                .Where(p => p.CanRead && p.GetIndexParameters().Length == 0 && IsSupportedNumericType(p.PropertyType))
+                .ToList();
+
+            if (props.Count == 1)
+            {
+                try
+                {
+                    var propValue = props[0].GetValue(value);
+                    if (propValue != null)
                     {
-                        Plugin.Log.Debug($"[结构体查找] 找到名称匹配: {type.FullName}");
-                        Plugin.Log.Debug($"[结构体查找]   IsValueType: {type.IsValueType}");
-
-                        // 尝试多种方式获取 StructLayout 特性
-                        var structLayoutAttr = type.GetCustomAttribute<StructLayoutAttribute>(inherit: false);
-
-                        // 如果第一种方式失败，尝试直接从 CustomAttributes 查找
-                        if (structLayoutAttr == null)
-                        {
-                            var attrs = type.GetCustomAttributesData();
-                            foreach (var attr in attrs)
-                            {
-                                if (attr.AttributeType == typeof(StructLayoutAttribute))
-                                {
-                                    structLayoutAttr = (StructLayoutAttribute)Attribute.GetCustomAttribute(type, typeof(StructLayoutAttribute));
-                                    break;
-                                }
-                            }
-                        }
-
-                        Plugin.Log.Debug($"[结构体查找]   StructLayout: {structLayoutAttr != null}");
-
-                        // 对于 unsafe struct，只要是 ValueType 就认为是有效的
-                        if (type.IsValueType)
-                        {
-                            _structTypeCache[opcodeName] = type;
-                            Plugin.Log.Info($"[结构体查找] ✓ 成功找到结构体: {type.FullName} (Size: {Marshal.SizeOf(type)} 字节)");
-                            return type;
-                        }
+                        numericType = props[0].PropertyType;
+                        numericValue = propValue;
+                        return true;
                     }
                 }
-
-                Plugin.Log.Warning($"[结构体查找] ✗ 未找到结构体: {opcodeName}");
+                catch
+                {
+                    // ignore
+                }
             }
-            catch (Exception ex)
+
+            return false;
+        }
+
+        private static bool IsSupportedNumericType(Type type)
+        {
+            return type == typeof(byte) || type == typeof(ushort) || type == typeof(uint) || type == typeof(ulong)
+                || type == typeof(short) || type == typeof(int) || type == typeof(long)
+                || type == typeof(float) || type == typeof(double) || type == typeof(nint) || type == typeof(IntPtr)/* 鬼知道为什么他妈会自动重映射到这个不认nint */;
+        }
+
+        private static int GetTypeSizeSafe(Type type, int fallback)
+        {
+            try
             {
-                Plugin.Log.Error($"[结构体查找] 查找时出错: {ex.Message}");
+                var size = Marshal.SizeOf(type);
+                return size > 0 ? size : fallback;
             }
-
-            _structTypeCache[opcodeName] = null;
-            return null;
+            catch
+            {
+                return fallback;
+            }
         }
 
         private unsafe string ReadFieldValue(byte[] data, int offset, Type fieldType, string fieldName, Type? structType = null, List<FieldInfo>? allFields = null)
         {
             if (offset >= data.Length)
-                return "超出范围";
+                return "Out of range";
 
             fixed (byte* ptr = data)
             {
@@ -958,7 +1291,12 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     {
                         ushort value = *(ushort*)(ptr + offset);
 
-                        // 特殊处理：如果是 ActorControl 相关结构体的 Id 字段，显示枚举名称
+                        if (fieldName.Contains("facing", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var decodedFacing = CoordinateConverter.DecodeUShortHeading(value);
+                            return $"0x{value:X4} ({decodedFacing:F6} rad)";
+                        }
+
                         if (fieldName == "Id" && structType != null &&
                             (structType.Name == "DOWN_ActorControl" ||
                              structType.Name == "DOWN_ActorControlSelf" ||
@@ -1001,10 +1339,9 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 if (fieldType == typeof(double))
                     return offset + 7 < data.Length ? $"{*(double*)(ptr + offset):F2}" : "N/A";
 
-                // 处理 Vector3 类型
                 if (fieldType == typeof(Vector3))
                 {
-                    if (offset + 11 < data.Length) // Vector3 是 12 字节 (3 * 4)
+                    if (offset + 11 < data.Length)
                     {
                         float x = *(float*)(ptr + offset);
                         float y = *(float*)(ptr + offset + 4);
@@ -1014,25 +1351,20 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     return "N/A";
                 }
 
-                // 处理 fixed 数组（编译器会生成特殊的嵌套类型）
-                if (fieldType.Name.Contains("<") || fieldType.IsNestedPublic || fieldType.Name.Contains("e__FixedBuffer"))
+                if (PacketFieldFlattener.IsFixedArrayLike(fieldType))
                 {
                     string lowerFieldName = fieldName.ToLower();
 
-                    // 处理需要坐标转换的 Pos 字段（从 ushort 转换为 Vector3）
                     if (lowerFieldName.Contains("pos") && structType != null)
                     {
-                        // 根据结构体类型判断是否需要坐标转换
                         string structName = structType.Name;
 
-                        // 需要使用 pos_web_to_raw 转换的结构体
                         bool needsWebToRawConversion = structName == "DOWN_ActorMove" ||
                                                      structName == "DOWN_ActorCast" ||
                                                      structName.Contains("DOWN_AoeEffect");
 
                         if (needsWebToRawConversion && fieldType.Name.Contains("UInt16"))
                         {
-                            // 读取 3 个 ushort 坐标值并转换为 Vector3
                             if (offset + 5 < data.Length) // 3 * sizeof(ushort) = 6 bytes
                             {
                                 ushort x = *(ushort*)(ptr + offset);
@@ -1043,11 +1375,10 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                                 var pos = CoordinateConverter.CreatePosFromWebCoords(webCoords);
                                 return $"({pos.X:F3}, {pos.Y:F3}, {pos.Z:F3})";
                             }
-                            return "[Pos] 数据不足";
+                            return "[Pos] Insufficient Data";
                         }
                     }
 
-                    // 处理名称字节数组
                     if (lowerFieldName.Contains("name"))
                     {
                         int maxBytes = Math.Min(32, data.Length - offset);
@@ -1056,54 +1387,30 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                             var nameBytes = new byte[maxBytes];
                             Array.Copy(data, offset, nameBytes, 0, maxBytes);
                             var name = System.Text.Encoding.UTF8.GetString(nameBytes).TrimEnd('\0');
-                            return string.IsNullOrEmpty(name) ? "[空名称]" : name;
+                            return string.IsNullOrEmpty(name) ? "[Empty Name]" : name;
                         }
-                        return "[名称] 数据不足";
+                        return "[Name] Insufficient Data";
                     }
 
-                    // 处理其他字节数组
-                    if (fieldType.Name.Contains("Byte"))
-                    {
-                        int remainingBytes = Math.Min(16, data.Length - offset);
-                        if (remainingBytes > 0)
-                        {
-                            var bytes = new byte[remainingBytes];
-                            Array.Copy(data, offset, bytes, 0, remainingBytes);
-                            return BitConverter.ToString(bytes).Replace("-", " ");
-                        }
+                    var totalBytes = GetTypeSizeSafe(fieldType, 32);
+                    var remaining = data.Length - offset;
+                    var previewBytes = Math.Min(Math.Min(totalBytes, 32), remaining);
+                    if (previewBytes <= 0)
                         return "N/A";
-                    }
 
-                    // 其他固定数组显示基本信息
-                    return $"[固定数组]";
+                    var rawBytes = new byte[previewBytes];
+                    Array.Copy(data, offset, rawBytes, 0, previewBytes);
+                    var hex = BitConverter.ToString(rawBytes).Replace("-", " ");
+                    return totalBytes > previewBytes
+                        ? $"{hex} ... ({totalBytes} bytes)"
+                        : $"{hex} ({totalBytes} bytes)";
                 }
 
-                return $"未知类型 ({fieldType.Name})";
+                return $"Unknown Type ({fieldType.Name})";
             }
-        }
-
-        private void OpenResendWindow(PacketInfo packet)
-        {
-            // 查找对应的结构体
-            var structType = FindStructType(packet.OpcodeName);
-
-            // 生成唯一的窗口ID
-            var windowId = $"ResendPacket{packet.Timestamp.Ticks}";
-
-            // 检查是否已经存在相同的窗口
-            var existingWindow = Plugin.WindowSystem.Windows.FirstOrDefault(w => w.WindowName.Contains(windowId));
-            if (existingWindow != null)
-            {
-                // 如果窗口已存在，直接打开它
-                existingWindow.IsOpen = true;
-                return;
-            }
-
-            // 创建重发窗口
-            var resendWindow = new PacketResendWindow(Plugin, packet, structType);
-
-            // 添加到窗口系统
-            Plugin.WindowSystem.AddWindow(resendWindow);
         }
     }
 }
+
+
+

@@ -18,6 +18,54 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
         [FieldOffset(0x8)] public uint arg1;
         [FieldOffset(0xC)] public uint arg2;
         [FieldOffset(0x10)] public uint arg3;
+        [FieldOffset(0x14)] public uint arg4;
+        [FieldOffset(0x18)] public uint arg5;
+        [FieldOffset(0x1C)] public uint arg6;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 120)]
+    public struct UP_InitRequest
+    {
+        [FieldOffset(0x28)] public unsafe fixed byte client_type[8];    // "client"
+        [FieldOffset(0x30)] public unsafe fixed byte token_action[16];   // "getaddtokenitem"
+        [FieldOffset(0x40)] public unsafe fixed byte build_tag[9];       // "fishsave\0"
+        [FieldOffset(0x49)] public nint func_ptr;                      // runtime addr
+        [FieldOffset(0x51)] public nint integrity_ptr_1;
+        [FieldOffset(0x59)] public nint integrity_ptr_2;
+        [FieldOffset(0x61)] public nint integrity_ptr_3;
+        [FieldOffset(0x69)] public nint integrity_ptr_4;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Pack = 1, Size = 56)]
+    public unsafe struct UP_GMCommandName
+    {
+        [FieldOffset(0x00)]
+        public uint command;
+        [FieldOffset(0x04)]
+        public int arg0;
+        [FieldOffset(0x08)]
+        public int arg1;
+        [FieldOffset(0x0C)]
+        public int arg2;
+        [FieldOffset(0x10)]
+        public int arg3;
+        [FieldOffset(0x14)]
+        public ushort world_id;
+        [FieldOffset(0x16)]
+        public fixed byte name[34];
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    public struct UP_ZoneJump
+    {
+        [FieldOffset(0)]
+        public uint ExitBox;
+
+        [FieldOffset(4)]
+        public Vector3 Position;
+
+        [FieldOffset(16)]
+        public uint LandSetIndex;
     }
 
     /// <summary>
@@ -202,10 +250,19 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     /// <summary>
     /// Ping 请求
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 0x18)]
-    public struct UP_PingReq
+    [StructLayout(LayoutKind.Explicit, Size = 0x20)]
+    public struct UP_PingSync
     {
-        [FieldOffset(0x0)] public uint time_ms;
+        [FieldOffset(0x0)] public uint system_uptime_ms;
+        [FieldOffset(0x4)] public uint delta_ms;
+
+        [FieldOffset(0x08)]
+        public uint unk_pad8;
+
+        [FieldOffset(0x0C)] public float pos_x;
+        [FieldOffset(0x10)] public float pos_y;
+        [FieldOffset(0x14)] public float pos_z;
+        [FieldOffset(0x18)] public float rotation;
     }
 
     /// <summary>

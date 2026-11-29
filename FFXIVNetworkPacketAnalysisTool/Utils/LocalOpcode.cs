@@ -12,6 +12,9 @@ namespace FFXIVNetworkPacketAnalysisTool.Utils;
 /// </summary>
 public static class LocalOpcode
 {
+    private const int SendDutyRequestOpcode = 0x036D;
+    private const string SendDutyRequestOpcodeName = "UP_SendDutyRequest";
+
     // 潜水艇TP的
     [Opcode(name:"UP_DiveStart",offset:0x4)]
     private static readonly CompSig DiveStartOpcodeBaseSig =
@@ -39,6 +42,9 @@ public static class LocalOpcode
                 }
             }
         }
+
+        // Manual override requested by user.
+        opcodes[SendDutyRequestOpcode] = SendDutyRequestOpcodeName;
     }
 
     private static int SanSig(CompSig sig ,int offset)

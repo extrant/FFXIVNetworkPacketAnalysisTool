@@ -1,16 +1,36 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
-<Project Sdk="Dalamud.CN.NET.Sdk/14.0.1">
-  <PropertyGroup>
-    <Version>0.0.0.3</Version>
-    <Description>A sample plugin.</Description>
-    <PackageProjectUrl>https://github.com/goatcorp/SamplePlugin</PackageProjectUrl>
-    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
-    <IsPackable>false</IsPackable>
-    <TargetFramework>net10.0-windows7.0</TargetFramework>
-  </PropertyGroup>
-  <ItemGroup>
-    <Content Include="FFXIVNetworkPacketAnalysisTool.json" />
-  </ItemGroup>
-  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
-  </Target>
+<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="Dalamud.CN.NET.Sdk/15.0.0">
+    <PropertyGroup>
+        <Version>0.0.0.3</Version>
+        <Description>A sample plugin.</Description>
+        <PackageProjectUrl>https://github.com/goatcorp/SamplePlugin</PackageProjectUrl>
+        <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
+        <IsPackable>false</IsPackable>
+        <TargetFramework>net10.0-windows7.0</TargetFramework>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Reference Include="Reloaded.Hooks.Definitions">
+            <HintPath>$(DalamudLibPath)Reloaded.Hooks.Definitions.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="Reloaded.Memory">
+            <HintPath>$(DalamudLibPath)Reloaded.Memory.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="goatcorp.Reloaded.Hooks">
+            <HintPath>$(DalamudLibPath)goatcorp.Reloaded.Hooks.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+    </ItemGroup>
+    
+    <ItemGroup>
+        <Content Include="FFXIVNetworkPacketAnalysisTool.json" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <EmbeddedResource Include="Resources\opcodekeytable.bin" />
+    </ItemGroup>
+        <Target Name="PostBuild" AfterTargets="PostBuildEvent">
+    </Target>
 </Project>

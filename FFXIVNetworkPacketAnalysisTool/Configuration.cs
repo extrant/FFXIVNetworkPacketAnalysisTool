@@ -17,9 +17,14 @@ public class Configuration : IPluginConfiguration
     // UI 设置 - 包分析工具
     public bool ShowSendPackets { get; set; } = true;
     public bool ShowReceivePackets { get; set; } = true;
+    public bool ShowZonePackets { get; set; } = true;
+    public bool ShowChatPackets { get; set; } = true;
+    public bool ShowLobbyPackets { get; set; } = true;
     public bool ShowOnlyKnownOpcodes { get; set; } = false;
     public bool AutoScroll { get; set; } = true;
     public bool CaptureEnabled { get; set; } = true;
+    public bool LogSendPacketNativeCallstack { get; set; } = false;
+    public string LogSendPacketOpcodeFilter { get; set; } = "";
 
     // 性能设置
     public int MaxPacketsPerSession { get; set; } = 5000; // 单个会话最大包数量
@@ -28,5 +33,13 @@ public class Configuration : IPluginConfiguration
     public void Save()
     {
         Plugin.PluginInterface.SavePluginConfig(this);
+    }
+
+    public void EnsureInitialized()
+    {
+        UpOpcodes ??= [];
+        DownOpcodes ??= [];
+
+        LogSendPacketOpcodeFilter ??= string.Empty;
     }
 }

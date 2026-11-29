@@ -5,6 +5,10 @@ using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game.Event;
+using FFXIVClientStructs.FFXIV.Client.Game.InstanceContent;
+using FFXIVClientStructs.FFXIV.Client.Network;
+using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVNetworkPacketAnalysisTool.Utils;
 using FFXIVNetworkPacketAnalysisTool.Windows;
 using System;
@@ -44,9 +48,12 @@ public sealed class Plugin : IDalamudPlugin
     public static Lumina.GameData LuminaGameData => DataManager.GameData;
     public NetRe MyNetRe { get; private set; } = null!;
 
+    public static string IDAToDalamud(string str) => str.Replace("?", "??");
+
     public Plugin()
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        Configuration.EnsureInitialized();
 
         // you might normally want to embed resources and load them from the manifest stream
         var goatImagePath = Path.Combine(PluginInterface.AssemblyLocation.Directory?.FullName!, "background.png");
@@ -75,7 +82,6 @@ public sealed class Plugin : IDalamudPlugin
         onlineOpcode.Run();
 
         MyNetRe = new NetRe(Configuration);
-
     }
 
     public void Dispose()
