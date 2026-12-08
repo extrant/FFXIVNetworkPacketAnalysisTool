@@ -18,9 +18,13 @@ FFXIV Network Packet Analysis Tool 以下简称 FFXIV NPATool 是一个用于分
 
 
 
-- **实时网络包捕获**：捕获游戏客户端与服务器之间的网络数据包（收包/发包），并以具体时间轴显示。还能实现对于Opcode包名的解析，但这个功能依靠:\
- `https://github.com/extrant/FFXIV.EXE/blob/main/Opcode/all_opcodes.json`\
- 实现，并不能保证Opcode的实时性。十分建议您自己实现一个Opcode解析方案，或者为FFXIV.EXE项目提供最新的Opcode解析。您可以加入 `https://discord.gg/g8QKPAnCBa` 并找到其中的 FFXIV NPATool 类别进行交流。
+- **实时网络包捕获**：捕获游戏客户端与服务器之间的网络数据包（Zone / Chat / Lobby 通道，收包/发包），并以具体时间轴显示，下行包自动解混淆。
+
+- **Opcode 包名解析（仅国服）**：插件启动时按当前游戏版本号，自动拉取 [Yarukon/FFXIVNetworkOpcodes](https://github.com/Yarukon/FFXIVNetworkOpcodes) 发布的国服 Opcode：\
+ `output/CN_{版本日期}/opcodes_internal.json`（例如 `CN_2026.11.25`）。\
+ 在线表拉取完成前，或当前版本尚未发布 / 网络失败时，使用内置固定表 + 本地二进制解析兜底。\
+ **本插件只适配国服。** 如果需要国际服 / 韩服，请自行修改源码：`Utils/OnlineOpcode.cs` 中的 `OnlineRegion`（以及 `ClientZoneOpcodeMap` / `ServerZoneOpcodeMap` 内置兜底表）。\
+ 您可以加入 `https://discord.gg/g8QKPAnCBa` 并找到其中的 FFXIV NPATool 类别进行交流。
 
 - **多会话管理**：支持创建多个独立的捕获会话，方便对比不同时段的数据。
 
