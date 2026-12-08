@@ -1,3 +1,5 @@
+using Dalamud.Interface;
+using Dalamud.Interface.Components;
 using Dalamud.Interface.Windowing;
 using FFXIVNetworkPacketAnalysisTool.Utils;
 using System;
@@ -20,12 +22,34 @@ public class PacketResendWindow : Window, IDisposable
     private Dictionary<string, string> FieldInputs = new Dictionary<string, string>();
     private const int PACKET_HEADER_SIZE = 0x20;
 
+    private static readonly Vector4 SendColor = new(0.45f, 0.72f, 1.00f, 1f);
+    private static readonly Vector4 RecvColor = new(1.00f, 0.70f, 0.32f, 1f);
+    private static readonly Vector4 OkColor = new(0.45f, 0.85f, 0.45f, 1f);
+    private static readonly Vector4 WarnColor = new(1.00f, 0.76f, 0.30f, 1f);
+    private static readonly Vector4 ErrorColor = new(1.00f, 0.45f, 0.45f, 1f);
+
+    // 出错信息直接显示在窗口里（以前只写日志，看起来像是点了没反应）。
+    private string _error = "";
+
+    // 只有 Zone 通道的发包（客户端 -> 服务器）可以重发。
+    private bool CanResend =>
+        OriginalPacket.Direction == PacketDirection.Send &&
+        OriginalPacket.Channel == PacketChannel.Zone &&
+        OriginalPacket.Segment == SegmentType.Ipc;
+
+    private static string BuildWindowTitle(PacketInfo packet) =>
+        $"{Loc.F("resend.title", packet.OpcodeName)}###ResendPacket{packet.Timestamp.Ticks}";
+
+    private void OnLanguageChanged() => WindowName = BuildWindowTitle(OriginalPacket);
+
     public PacketResendWindow(Plugin plugin, PacketInfo packet, Type? structType)
-        : base($"重发包 - {packet.OpcodeName}###ResendPacket{packet.Timestamp.Ticks}")
+        : base(BuildWindowTitle(packet))
     {
+        Size = new Vector2(640, 460);
+        SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(600, 400),
+            MinimumSize = new Vector2(420, 280),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
         };
 
@@ -43,11 +67,13 @@ public class PacketResendWindow : Window, IDisposable
             InitializeFieldValues();
         }
 
+        Loc.Changed += OnLanguageChanged;
         IsOpen = true;
     }
 
     public void Dispose()
     {
+        Loc.Changed -= OnLanguageChanged;
         // 从窗口系统中移除
         Plugin.WindowSystem.RemoveWindow(this);
     }
@@ -125,60 +151,101 @@ public class PacketResendWindow : Window, IDisposable
 
     public override void Draw()
     {
-        ImGui.Text($"原始包: {OriginalPacket.OpcodeName} (0x{OriginalPacket.Opcode:X4})");
-        ImGui.Text($"方向: {OriginalPacket.DirectionString}");
-        ImGui.Text($"时间: {OriginalPacket.Timestamp:yyyy-MM-dd HH:mm:ss.fff}");
+        bool isSend = OriginalPacket.Direction == PacketDirection.Send;
+
+        ImGui.TextColored(isSend ? SendColor : RecvColor, Loc.T(isSend ? "dir.send" : "dir.recv"));
+        ImGui.SameLine();
+        ImGui.TextUnformatted(OriginalPacket.OpcodeName);
+        ImGui.SameLine();
+        ImGui.TextDisabled($"0x{OriginalPacket.Opcode:X4}  {OriginalPacket.Timestamp:HH:mm:ss.fff}");
+
+        ImGui.PushTextWrapPos(0f);
+        // 重发会真的向服务器发送数据，始终提示。
+        ImGui.TextColored(WarnColor, Loc.T("resend.warning"));
+        if (!CanResend)
+            ImGui.TextColored(ErrorColor, Loc.T("menu.resend.disabled"));
+        if (!string.IsNullOrEmpty(_error))
+            ImGui.TextColored(ErrorColor, _error);
+        ImGui.PopTextWrapPos();
         ImGui.Separator();
+
+        // 底部留一行给按钮，其余空间给字段表。
+        float footerHeight = ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().ItemSpacing.Y;
 
         if (StructType == null)
         {
-            ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), "未找到对应的结构体定义，无法编辑字段");
-            ImGui.TextWrapped("只能重发原始数据。");
-            ImGui.Separator();
-
-            if (ImGui.Button("重发原始包"))
-            {
-                ResendPacket();
-            }
+            ImGui.BeginChild("NoStructChild", new Vector2(0, -footerHeight), false);
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(WarnColor, Loc.T("resend.noStruct"));
+            ImGui.TextDisabled(Loc.T("resend.noStruct.hint"));
+            ImGui.PopTextWrapPos();
+            ImGui.EndChild();
         }
         else
         {
-            DrawFieldEditor();
+            DrawFieldEditor(footerHeight);
         }
 
-        ImGui.Spacing();
         ImGui.Separator();
 
-        if (ImGui.Button("关闭"))
+        ImGui.BeginDisabled(!CanResend);
+        if (StructType == null)
         {
-            IsOpen = false;
+            if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.PaperPlane, $"{Loc.T("resend.sendRaw")}###resendRaw"))
+                ResendPacket();
         }
+        else
+        {
+            if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.PaperPlane, $"{Loc.T("resend.applyAndSend")}###resendApply"))
+            {
+                _error = "";
+                if (ApplyFieldChanges())
+                    ResendPacket();
+            }
+        }
+        ImGui.EndDisabled();
+
+        if (StructType != null)
+        {
+            ImGui.SameLine();
+            if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.Undo, $"{Loc.T("resend.reset")}###resendReset"))
+            {
+                Array.Copy(OriginalPacket.RawData, EditableData, OriginalPacket.RawData.Length);
+                InitializeFieldValues();
+                _error = "";
+            }
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button($"{Loc.T("common.close")}###resendClose"))
+            IsOpen = false;
     }
 
-    private void DrawFieldEditor()
+    private void DrawFieldEditor(float footerHeight)
     {
         if (StructType == null) return;
 
-        ImGui.TextColored(new Vector4(0.4f, 0.8f, 0.4f, 1f), $"结构体: {StructType.Name}");
-        ImGui.Text("编辑字段值后点击\"应用并重发\"");
-        ImGui.Separator();
+        ImGui.TextColored(OkColor, StructType.Name);
+        ImGui.SameLine();
+        ImGui.TextDisabled(Loc.T("resend.editHint"));
 
         var fields = StructType.GetFields(BindingFlags.Public | BindingFlags.Instance)
             .Where(f => f.GetCustomAttribute<FieldOffsetAttribute>() != null)
             .OrderBy(f => f.GetCustomAttribute<FieldOffsetAttribute>()!.Value)
             .ToList();
 
-        ImGui.BeginChild("FieldEditorChild", new Vector2(0, -40), true);
+        var style = ImGui.GetStyle();
+        float pad = style.CellPadding.X * 2f + ImGui.GetFontSize() * 0.5f;
+        var flags = ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuterH | ImGuiTableFlags.RowBg |
+                    ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable | ImGuiTableFlags.SizingFixedFit;
 
-        ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, new Vector2(8f, 6f));
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 4f));
-
-        if (ImGui.BeginTable("FieldEditor", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY))
+        if (ImGui.BeginTable("FieldEditorV2", 4, flags, new Vector2(0, -footerHeight)))
         {
-            ImGui.TableSetupColumn("偏移", ImGuiTableColumnFlags.WidthFixed, 80f);
-            ImGui.TableSetupColumn("字段名", ImGuiTableColumnFlags.WidthFixed, 150f);
-            ImGui.TableSetupColumn("类型", ImGuiTableColumnFlags.WidthFixed, 120f);
-            ImGui.TableSetupColumn("值", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableSetupColumn($"{Loc.T("struct.col.offset")}###colOffset", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("0x0000").X + pad);
+            ImGui.TableSetupColumn($"{Loc.T("struct.col.field")}###colField", ImGuiTableColumnFlags.WidthFixed, ImGui.GetFontSize() * 9f);
+            ImGui.TableSetupColumn($"{Loc.T("struct.col.type")}###colType", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("UInt16Array").X + pad);
+            ImGui.TableSetupColumn($"{Loc.T("struct.col.value")}###colValue", ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableHeadersRow();
 
             foreach (var field in fields)
@@ -190,37 +257,22 @@ public class PacketResendWindow : Window, IDisposable
 
                 ImGui.TableNextRow();
                 ImGui.TableNextColumn();
-                ImGui.Text($"0x{offset:X2}");
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted($"0x{offset:X2}");
 
                 ImGui.TableNextColumn();
-                ImGui.Text(field.Name);
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(field.Name);
 
                 ImGui.TableNextColumn();
-                ImGui.Text(field.FieldType.Name);
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextDisabled(field.FieldType.Name);
 
                 ImGui.TableNextColumn();
                 DrawFieldInput(field);
             }
 
             ImGui.EndTable();
-        }
-
-        ImGui.PopStyleVar(2);
-        ImGui.EndChild();
-
-        if (ImGui.Button("应用并重发"))
-        {
-            if (ApplyFieldChanges())
-            {
-                ResendPacket();
-            }
-        }
-
-        ImGui.SameLine();
-        if (ImGui.Button("重置为原始值"))
-        {
-            Array.Copy(OriginalPacket.RawData, EditableData, OriginalPacket.RawData.Length);
-            InitializeFieldValues();
         }
     }
 
@@ -243,6 +295,7 @@ public class PacketResendWindow : Window, IDisposable
 
             var previewValue = $"{enumNames[currentIndex]} ({currentValue})";
 
+            ImGui.SetNextItemWidth(-1);
             if (ImGui.BeginCombo("##enum", previewValue))
             {
                 for (int i = 0; i < enumNames.Length; i++)
@@ -254,7 +307,7 @@ public class PacketResendWindow : Window, IDisposable
                     if (ImGui.Selectable(displayText, isSelected))
                     {
                         FieldValues[field.Name] = enumValue!;
-                        FieldInputs[field.Name] = enumValue!.ToString()!;
+                        FieldInputs[field.Name] = FormatValueForInput(enumValue!, field.FieldType);
                     }
 
                     if (isSelected)
@@ -268,19 +321,19 @@ public class PacketResendWindow : Window, IDisposable
         {
             // Vector3 类型：使用三个浮点数输入框
             var vec3 = (Vector3)FieldValues[field.Name];
-            ImGui.SetNextItemWidth(100);
+            ImGui.SetNextItemWidth(ImGui.GetFontSize() * 6.5f);
             if (ImGui.DragFloat("##x", ref vec3.X, 0.1f, float.MinValue, float.MaxValue, "X: %.3f"))
             {
                 FieldValues[field.Name] = vec3;
             }
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(100);
+            ImGui.SetNextItemWidth(ImGui.GetFontSize() * 6.5f);
             if (ImGui.DragFloat("##y", ref vec3.Y, 0.1f, float.MinValue, float.MaxValue, "Y: %.3f"))
             {
                 FieldValues[field.Name] = vec3;
             }
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(100);
+            ImGui.SetNextItemWidth(ImGui.GetFontSize() * 6.5f);
             if (ImGui.DragFloat("##z", ref vec3.Z, 0.1f, float.MinValue, float.MaxValue, "Z: %.3f"))
             {
                 FieldValues[field.Name] = vec3;
@@ -331,19 +384,19 @@ public class PacketResendWindow : Window, IDisposable
                     }
 
                     // 使用三个浮点数拖拽条编辑
-                    ImGui.SetNextItemWidth(100);
+                    ImGui.SetNextItemWidth(ImGui.GetFontSize() * 6.5f);
                     if (ImGui.DragFloat("##x", ref currentPos.X, 0.1f, float.MinValue, float.MaxValue, "X: %.3f"))
                     {
                         FieldValues[field.Name] = currentPos;
                     }
                     ImGui.SameLine();
-                    ImGui.SetNextItemWidth(100);
+                    ImGui.SetNextItemWidth(ImGui.GetFontSize() * 6.5f);
                     if (ImGui.DragFloat("##y", ref currentPos.Y, 0.1f, float.MinValue, float.MaxValue, "Y: %.3f"))
                     {
                         FieldValues[field.Name] = currentPos;
                     }
                     ImGui.SameLine();
-                    ImGui.SetNextItemWidth(100);
+                    ImGui.SetNextItemWidth(ImGui.GetFontSize() * 6.5f);
                     if (ImGui.DragFloat("##z", ref currentPos.Z, 0.1f, float.MinValue, float.MaxValue, "Z: %.3f"))
                     {
                         FieldValues[field.Name] = currentPos;
@@ -351,13 +404,13 @@ public class PacketResendWindow : Window, IDisposable
                 }
                 else
                 {
-                    ImGui.TextColored(new Vector4(0.7f, 0.7f, 0.7f, 1f), "[固定数组 - 暂不支持编辑]");
+                    ImGui.TextDisabled(Loc.T("resend.fixedArray"));
                 }
             }
             else
             {
                 // 其他固定数组：显示但不允许编辑
-                ImGui.TextColored(new Vector4(0.7f, 0.7f, 0.7f, 1f), "[固定数组 - 暂不支持编辑]");
+                ImGui.TextDisabled(Loc.T("resend.fixedArray"));
             }
         }
         else
@@ -448,6 +501,8 @@ public class PacketResendWindow : Window, IDisposable
                     {
                         value = FieldValues[field.Name];
                     }
+
+                    WriteFieldValue(field.FieldType, EditableData, offset, value);
                 }
                 else if (IsComplexType(field.FieldType))
                 {
@@ -466,8 +521,8 @@ public class PacketResendWindow : Window, IDisposable
             }
             catch (Exception ex)
             {
-                Plugin.Log.Error($"应用字段 {field.Name} 时出错: {ex.Message}");
-                ImGui.OpenPopup("错误");
+                Plugin.Log.Error($"Apply field {field.Name} failed: {ex.Message}");
+                _error = Loc.F("resend.error.field", field.Name, ex.Message);
                 return false;
             }
         }
@@ -505,7 +560,7 @@ public class PacketResendWindow : Window, IDisposable
         else if (targetType == typeof(double))
             return double.Parse(input);
 
-        throw new NotSupportedException($"不支持的类型: {targetType.Name}");
+        throw new NotSupportedException(Loc.F("resend.error.type", targetType.Name));
     }
 
     private unsafe void ResendPacket()
@@ -513,9 +568,9 @@ public class PacketResendWindow : Window, IDisposable
         try
         {
             // 注意：只支持发包（客户端->服务器）
-            if (OriginalPacket.Direction != PacketDirection.Send)
+            if (!CanResend)
             {
-                Plugin.Log.Warning("只能重发发包（客户端->服务器）");
+                _error = Loc.T("menu.resend.disabled");
                 return;
             }
 
@@ -524,14 +579,16 @@ public class PacketResendWindow : Window, IDisposable
             var sendPacketField = typeof(NetRe).GetField("SendPacket", BindingFlags.NonPublic | BindingFlags.Static);
             if (sendPacketField == null)
             {
-                Plugin.Log.Error("无法找到 SendPacket 委托");
+                Plugin.Log.Error("SendPacket delegate not found.");
+                _error = Loc.F("resend.error.send", "SendPacket delegate not found");
                 return;
             }
 
             var sendPacketDelegate = sendPacketField.GetValue(null);
             if (sendPacketDelegate == null)
             {
-                Plugin.Log.Error("SendPacket 委托未初始化");
+                Plugin.Log.Error("SendPacket delegate not initialized.");
+                _error = Loc.F("resend.error.send", "SendPacket delegate not initialized");
                 return;
             }
 
@@ -539,7 +596,8 @@ public class PacketResendWindow : Window, IDisposable
             var frameworkInstance = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework.Instance();
             if (frameworkInstance == null || frameworkInstance->NetworkModuleProxy == null)
             {
-                Plugin.Log.Error("NetworkModuleProxy 未初始化");
+                Plugin.Log.Error("NetworkModuleProxy not initialized.");
+                _error = Loc.F("resend.error.send", "NetworkModuleProxy not initialized");
                 return;
             }
 
@@ -556,7 +614,7 @@ public class PacketResendWindow : Window, IDisposable
                     var parameters = new object[] { (IntPtr)networkModule, (IntPtr)packetPtr, (uint)0, (uint)0x114514 };
                     var result = invokeMethod.Invoke(sendPacketDelegate, parameters);
 
-                    Plugin.Log.Info($"已重发包: {OriginalPacket.OpcodeName} (0x{OriginalPacket.Opcode:X4})");
+                    Plugin.Log.Info($"Resent packet: {OriginalPacket.OpcodeName} (0x{OriginalPacket.Opcode:X4})");
 
                     // 关闭窗口
                     IsOpen = false;
@@ -565,20 +623,21 @@ public class PacketResendWindow : Window, IDisposable
         }
         catch (Exception ex)
         {
-            Plugin.Log.Error($"重发包时出错: {ex.Message}\n{ex.StackTrace}");
+            Plugin.Log.Error($"Resend failed: {ex.Message}\n{ex.StackTrace}");
+            _error = Loc.F("resend.error.send", ex.InnerException?.Message ?? ex.Message);
         }
     }
 
     private object ReadFieldValue(Type type, byte[] data, int offset)
     {
         if (offset >= data.Length)
-            throw new IndexOutOfRangeException("偏移超出数据范围");
+            throw new IndexOutOfRangeException(Loc.T("resend.error.range"));
 
         var method = typeof(MainWindow.StructConverter)
             .GetMethod(nameof(MainWindow.StructConverter.FromBytesGeneric), BindingFlags.Static | BindingFlags.Public)
             ?.MakeGenericMethod(type);
 
-        return method?.Invoke(null, new object[] { data, offset }) ?? throw new InvalidOperationException("无法读取字段值");
+        return method?.Invoke(null, new object[] { data, offset }) ?? throw new InvalidOperationException(Loc.T("resend.error.read"));
     }
 
     private unsafe Vector3 ReadWebPosFromData(byte[] data, int offset)
@@ -600,7 +659,7 @@ public class PacketResendWindow : Window, IDisposable
     private unsafe void WriteWebPosToData(byte[] data, int offset, Vector3 pos)
     {
         if (offset + 5 >= data.Length)
-            throw new IndexOutOfRangeException("偏移超出数据范围");
+            throw new IndexOutOfRangeException(Loc.T("resend.error.range"));
 
         fixed (byte* ptr = &data[offset])
         {
@@ -618,7 +677,7 @@ public class PacketResendWindow : Window, IDisposable
     private unsafe void WriteFieldValue(Type type, byte[] data, int offset, object value)
     {
         if (offset >= data.Length)
-            throw new IndexOutOfRangeException("偏移超出数据范围");
+            throw new IndexOutOfRangeException(Loc.T("resend.error.range"));
 
         fixed (byte* ptr = &data[offset])
         {
@@ -668,7 +727,7 @@ public class PacketResendWindow : Window, IDisposable
                 WriteFieldValue(underlyingType, data, offset, converted);
             }
             else
-                throw new NotSupportedException($"不支持的类型: {type.Name}");
+                throw new NotSupportedException(Loc.F("resend.error.type", type.Name));
         }
     }
 }

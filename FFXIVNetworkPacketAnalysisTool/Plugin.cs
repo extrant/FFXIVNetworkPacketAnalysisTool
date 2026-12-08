@@ -34,6 +34,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] public static IChatGui ChatGui { get; private set; } = null!;
     [PluginService] public static IAddonLifecycle AddonLifecycle { get; private set; } = null!;
     [PluginService] public static IFramework Framework { get; private set; } = null!;
+    [PluginService] public static IKeyState KeyState { get; private set; } = null!;
     private const string CommandName = "/FFNPAT";
 
 
@@ -55,6 +56,10 @@ public sealed class Plugin : IDalamudPlugin
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         Configuration.EnsureInitialized();
 
+        // 界面语言要在创建窗口之前确定（窗口标题会用到）。
+        Loc.Apply(Configuration.Language);
+        PluginInterface.LanguageChanged += OnDalamudLanguageChanged;
+
         // you might normally want to embed resources and load them from the manifest stream
         var goatImagePath = Path.Combine(PluginInterface.AssemblyLocation.Directory?.FullName!, "background.png");
 
@@ -68,7 +73,7 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "打开主窗口"
+            HelpMessage = Loc.T("command.help")
         });
 
         PluginInterface.UiBuilder.Draw += DrawUI;
@@ -77,15 +82,29 @@ public sealed class Plugin : IDalamudPlugin
 
         PluginInterface.UiBuilder.OpenMainUi += ToggleMainUI;
 
-        onlineOpcode = new OnlineOpcode(this);
+        try
+        {
+            onlineOpcode = new OnlineOpcode(this);
 
-        onlineOpcode.Run();
+            onlineOpcode.Run();
 
-        MyNetRe = new NetRe(Configuration);
+            MyNetRe = new NetRe(Configuration);
+        }
+        catch
+        {
+            // 构造失败时 Dalamud 不会调用 Dispose，这里自己清理已经注册的窗口、命令和事件。
+            Dispose();
+            throw;
+        }
     }
 
     public void Dispose()
     {
+        PluginInterface.LanguageChanged -= OnDalamudLanguageChanged;
+        PluginInterface.UiBuilder.Draw -= DrawUI;
+        PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUI;
+        PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUI;
+
         WindowSystem.RemoveAllWindows();
 
         ConfigWindow.Dispose();
@@ -98,6 +117,8 @@ public sealed class Plugin : IDalamudPlugin
     {
         ToggleMainUI();
     }
+
+    private void OnDalamudLanguageChanged(string langCode) => Loc.OnHostLanguageChanged();
 
     private void DrawUI() => WindowSystem.Draw();
 

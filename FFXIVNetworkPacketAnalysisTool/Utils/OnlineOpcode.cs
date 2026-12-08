@@ -99,8 +99,8 @@ public sealed class OnlineOpcode
         SwapTables(up, down);
 
         Plugin.ChatGui.Print(parserOk
-            ? $"{gameVersion} 内置Opcode已加载：上行 {up.Count}，下行固定 {fixedCount} + 解析 {mergedCount}。正在拉取在线国服Opcode..."
-            : $"{gameVersion} 内置Opcode已加载：上行 {up.Count}，下行固定 {fixedCount}（本地解析失败）。正在拉取在线国服Opcode...");
+            ? Loc.F("opcode.fallbackLoaded", gameVersion, up.Count, fixedCount, mergedCount)
+            : Loc.F("opcode.fallbackLoaded.noParser", gameVersion, up.Count, fixedCount));
         if (conflictCount > 0)
             Plugin.Log.Info($"[LocalOpcode] Fallback conflicts with fixed table: {conflictCount}.");
     }
@@ -112,7 +112,7 @@ public sealed class OnlineOpcode
             // GameVersionString 形如 2026.11.25.0000.0000，取日期部分对应仓库目录 CN_2026.11.25。
             if (gameVersion.Length < 10)
             {
-                Plugin.ChatGui.PrintError($"无法从游戏版本号 \"{gameVersion}\" 推断在线Opcode目录，继续使用内置表。");
+                Plugin.ChatGui.PrintError(Loc.F("opcode.badVersion", gameVersion));
                 return;
             }
 
@@ -123,7 +123,7 @@ public sealed class OnlineOpcode
             using var response = await client.GetAsync(url);
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
-                Plugin.ChatGui.PrintError($"在线Opcode暂无 {OnlineRegion}_{versionDate} 版本，继续使用内置表。");
+                Plugin.ChatGui.PrintError(Loc.F("opcode.notPublished", $"{OnlineRegion}_{versionDate}"));
                 return;
             }
 
@@ -132,7 +132,7 @@ public sealed class OnlineOpcode
 
             if (!TryParseOnline(json, out var onlineUp, out var onlineDown, out var onlineVersion))
             {
-                Plugin.ChatGui.PrintError("在线Opcode格式无法解析，继续使用内置表。");
+                Plugin.ChatGui.PrintError(Loc.T("opcode.parseFailed"));
                 return;
             }
 
@@ -147,14 +147,14 @@ public sealed class OnlineOpcode
 
             SwapTables(up, down);
 
-            Plugin.ChatGui.Print($"在线国服Opcode已加载 ({OnlineRegion} {onlineVersion})：上行 {onlineUpCount}，下行 {onlineDownCount} + 本地解析补充 {mergedCount}。");
+            Plugin.ChatGui.Print(Loc.F("opcode.onlineLoaded", $"{OnlineRegion} {onlineVersion}", onlineUpCount, onlineDownCount, mergedCount));
             Plugin.Log.Info($"[OnlineOpcode] {url} loaded. Up={up.Count}, Down={down.Count}, ParserMerged={mergedCount}, ParserConflicts={conflictCount}.");
         }
         catch (Exception ex)
         {
             try
             {
-                Plugin.ChatGui.PrintError($"拉取在线Opcode失败：{ex.Message}，继续使用内置表。");
+                Plugin.ChatGui.PrintError(Loc.F("opcode.fetchFailed", ex.Message));
             }
             catch
             {

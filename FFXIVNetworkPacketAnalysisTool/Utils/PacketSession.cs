@@ -26,14 +26,13 @@ namespace FFXIVNetworkPacketAnalysisTool.Utils
 
         public string GetDisplayName()
         {
-            return $"{SessionName} ({Packets.Count} 包)";
+            return $"{SessionName} ({Packets.Count})";
         }
 
         // 清理资源
         public void Dispose()
         {
             Packets.Clear();
-            Packets = null;
         }
     }
 }

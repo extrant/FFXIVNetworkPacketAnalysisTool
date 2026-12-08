@@ -1,5 +1,6 @@
 using Dalamud.Configuration;
 using Dalamud.Plugin;
+using FFXIVNetworkPacketAnalysisTool.Utils;
 using System;
 using System.Collections.Generic;
 
@@ -26,6 +27,11 @@ public class Configuration : IPluginConfiguration
     public bool LogSendPacketNativeCallstack { get; set; } = false;
     public string LogSendPacketOpcodeFilter { get; set; } = "";
 
+    // 界面
+    public UiLanguage Language { get; set; } = UiLanguage.Auto; // Auto = 跟随 Dalamud 界面语言
+    public bool CompactToolbar { get; set; } = false;           // 工具栏只显示图标
+    public float ListPanelRatio { get; set; } = 0.5f;           // 包列表占分栏的比例
+
     // 性能设置
     public int MaxPacketsPerSession { get; set; } = 5000; // 单个会话最大包数量
 
@@ -41,5 +47,12 @@ public class Configuration : IPluginConfiguration
         DownOpcodes ??= [];
 
         LogSendPacketOpcodeFilter ??= string.Empty;
+
+        if (!Enum.IsDefined(Language))
+            Language = UiLanguage.Auto;
+        if (float.IsNaN(ListPanelRatio) || ListPanelRatio < 0.15f || ListPanelRatio > 0.85f)
+            ListPanelRatio = 0.5f;
+        if (MaxPacketsPerSession < 100)
+            MaxPacketsPerSession = 100;
     }
 }

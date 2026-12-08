@@ -1,3 +1,6 @@
+using Dalamud.Game.ClientState.Keys;
+using Dalamud.Interface;
+using Dalamud.Interface.Components;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
@@ -97,51 +100,155 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
     public class MainWindow : Window, IDisposable
     {
-        private Plugin Plugin;
-        private NetRe NetRe => Plugin.MyNetRe;
+        private const string WindowId = "###FFXIVNetworkPacketAnalysisTool";
 
-        private List<PacketSession> _sessions = new List<PacketSession>();
+        // 方向配色用 蓝 / 橙（避开红绿，色盲友好），并且始终带箭头和文字，不只靠颜色区分。
+        private static readonly Vector4 SendColor = new(0.45f, 0.72f, 1.00f, 1f);
+        private static readonly Vector4 RecvColor = new(1.00f, 0.70f, 0.32f, 1f);
+        private static readonly Vector4 SendRowTint = new(0.25f, 0.50f, 0.95f, 0.10f);
+        private static readonly Vector4 RecvRowTint = new(0.95f, 0.60f, 0.15f, 0.10f);
+        private static readonly Vector4 OkColor = new(0.45f, 0.85f, 0.45f, 1f);
+        private static readonly Vector4 WarnColor = new(1.00f, 0.76f, 0.30f, 1f);
+        private static readonly Vector4 ErrorColor = new(1.00f, 0.45f, 0.45f, 1f);
+        private static readonly Vector4 HighlightColor = new(1.00f, 0.80f, 0.20f, 0.35f);
+
+        private static readonly TimeSpan StatusDuration = TimeSpan.FromSeconds(6);
+        private static readonly TimeSpan UndoDuration = TimeSpan.FromSeconds(15);
+
+        private readonly Plugin Plugin;
+
+        // 会话：_currentSession 是正在查看的，_activeSession 是正在接收新包的（始终是最新的那个）。
+        private readonly List<PacketSession> _sessions = new();
         private PacketSession _currentSession;
+        private PacketSession _activeSession;
         private int _sessionCounter = 1;
-        private long _pendingSessionSwitch = 0;
+        private long _pendingSessionSwitch;
 
-        private bool _isPaused = false;
-
-        private PacketInfo? _selectedPacket = null;
+        // 选择（支持多选）
+        private PacketInfo? _selectedPacket;
         private readonly HashSet<PacketInfo> _selectedPackets = new();
-        private PacketInfo? _lastClickedPacket = null; // Shift 多选的起点
+        private PacketInfo? _lastClickedPacket; // Shift 多选的起点
 
-        private float _leftPanelWidth = 600f;
-        private float _splitterWidth = 8f;
-        private bool _isDraggingSplitter = false;
-
+        // 过滤
         private string _filterText = "";
         private string _actorControlIdFilterText = "";
-        private string _saveLogStatusMessage = "";
-        private bool _saveLogStatusIsError = false;
-        private bool _showHexHeader = false;
+        private bool _focusFilter;
+        private List<PacketInfo> _filtered = new();
+        private FilterKey _filterKey;
+        private bool _filterValid;
+        private int _packetsVersion;
+
+        // 列表
+        private ImGuiListClipperPtr _clipper;
+        private bool _clipperCreated;
+        private bool _listAtBottom = true;
+        private bool _scrollToBottom;
+        private int _scrollToIndex = -1;
+        private bool _openContextMenu;
+        private PacketInfo? _contextPacket;
+
+        // 详情
+        private bool _showHexHeader;
+        private PacketInfo? _hexCachePacket;
+        private bool _hexCacheHeader;
+        private string[] _hexCacheLines = [];
+        private readonly Dictionary<Type, List<PacketFieldEntry>> _fieldCache = new();
+        private PacketInfo? _fieldValuesPacket;
+        private Type? _fieldValuesType;
+        private (string Value, bool IsError)[] _fieldValues = [];
+        private int _highlightStart = -1;
+        private int _highlightLength;
+        private int _lastScrolledHighlight = -1;
+
+        // 状态栏
+        private string _statusText = "";
+        private bool _statusIsError;
+        private DateTime _statusUntil;
+
+        // 撤销（清空 / 删除）
+        private PacketSession? _undoSession;
+        private List<PacketInfo>? _undoPackets;
+        private DateTime _undoUntil;
+
+        // 工具栏布局
+        private bool _toolbarCompact;
+        private bool _toolbarFirst;
+
+        private bool _settingsLoaded;
+        private long _listFocusTick;
 
         private int MaxPacketsInSession => Plugin.Configuration.MaxPacketsPerSession;
 
+        private bool IsCapturing => Plugin.MyNetRe?.CaptureEnabled ?? false;
+
+        private readonly record struct FilterKey(
+            long SessionId, int Version, string Filter, string ActorFilter,
+            bool Send, bool Receive, bool Zone, bool Chat, bool Lobby, bool KnownOnly);
+
+        private readonly record struct FilterToken(bool Exclude, string Term);
+
         public MainWindow(Plugin plugin, string goatImagePath)
-            : base("FFXIV NPATool###FFXIVNetworkPacketAnalysisTool")
+            : base(BuildWindowTitle())
         {
+            Size = new Vector2(1100, 680);
+            SizeCondition = ImGuiCond.FirstUseEver;
             SizeConstraints = new WindowSizeConstraints
             {
-                MinimumSize = new Vector2(900, 500),
+                MinimumSize = new Vector2(520, 360),
                 MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
             };
 
             Plugin = plugin;
 
-            _currentSession = new PacketSession(DateTime.Now.Ticks, $"Session {_sessionCounter}");
-            _sessions.Add(_currentSession);
+            _activeSession = new PacketSession(DateTime.Now.Ticks, $"Session {_sessionCounter}");
+            _currentSession = _activeSession;
+            _sessions.Add(_activeSession);
 
+            Loc.Changed += OnLanguageChanged;
+            Plugin.Framework.Update += OnFrameworkUpdate;
+        }
+
+        /// <summary>
+        /// 包列表有键盘焦点时，↑ / ↓ 用来移动选择，不再传给游戏（否则会同时转动镜头）。
+        /// 点一下游戏画面，列表失去焦点后方向键就恢复正常。
+        /// </summary>
+        private void OnFrameworkUpdate(IFramework framework)
+        {
+            if (!IsOpen || Environment.TickCount64 - _listFocusTick > 150)
+                return;
+
+            try
+            {
+                if (Plugin.KeyState[VirtualKey.UP])
+                    Plugin.KeyState[VirtualKey.UP] = false;
+                if (Plugin.KeyState[VirtualKey.DOWN])
+                    Plugin.KeyState[VirtualKey.DOWN] = false;
+            }
+            catch
+            {
+                // 取不到按键状态时不处理。
+            }
+        }
+
+        private static string BuildWindowTitle() => $"{Loc.T("window.title")}{WindowId}";
+
+        private void OnLanguageChanged()
+        {
+            WindowName = BuildWindowTitle();
+            _statusText = "";
         }
 
         public void Dispose()
         {
+            Loc.Changed -= OnLanguageChanged;
+            Plugin.Framework.Update -= OnFrameworkUpdate;
             SaveSettingsToConfig();
+
+            if (_clipperCreated)
+            {
+                _clipper.Destroy();
+                _clipperCreated = false;
+            }
 
             foreach (var session in _sessions)
             {
@@ -150,15 +257,12 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             _sessions.Clear();
         }
 
-        private bool _settingsLoaded = false;
-
         private void LoadSettingsFromConfig()
         {
             if (_settingsLoaded || Plugin.MyNetRe == null)
                 return;
 
-            var config = Plugin.Configuration;
-            Plugin.MyNetRe.CaptureEnabled = config.CaptureEnabled;
+            Plugin.MyNetRe.CaptureEnabled = Plugin.Configuration.CaptureEnabled;
             _settingsLoaded = true;
         }
 
@@ -174,308 +278,146 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         public override void Draw()
         {
             LoadSettingsFromConfig();
+            ProcessIncomingPackets();
 
-            if (!_isPaused && _currentSession.IsActive)
-            {
-                ProcessIncomingPackets();
-            }
-
+            DrawToolbar();
+            DrawFilterBar();
+            DrawAdvancedPanel();
             DrawSessionTabs();
-            ImGui.Separator();
 
-            DrawControlPanel();
-            ImGui.Separator();
+            var avail = ImGui.GetContentRegionAvail();
+            var statusBarHeight = ImGui.GetFrameHeightWithSpacing();
+            var splitHeight = Math.Max(avail.Y - statusBarHeight, ImGui.GetFrameHeight() * 4f);
+            DrawSplitView(new Vector2(avail.X, splitHeight));
 
-            DrawSplitView();
+            DrawStatusBar();
         }
+
+        // ---------------------------------------------------------------- 数据
 
         private void ProcessIncomingPackets()
         {
             if (Plugin.MyNetRe == null)
                 return;
 
+            // 新包始终进入最新会话，即使正在查看旧会话也不会丢包。
             int processedCount = 0;
-            while (processedCount < 100 && Plugin.MyNetRe.PacketQueue.TryDequeue(out var packet))
+            while (processedCount < 200 && Plugin.MyNetRe.PacketQueue.TryDequeue(out var packet))
             {
-                packet.SessionId = _currentSession.SessionId;
-                _currentSession.Packets.Add(packet);
+                packet.SessionId = _activeSession.SessionId;
+                _activeSession.Packets.Add(packet);
                 processedCount++;
-
-                if (_currentSession.Packets.Count > MaxPacketsInSession)
-                {
-                    var removedPacket = _currentSession.Packets[0];
-                    _currentSession.Packets.RemoveAt(0);
-                    _selectedPackets.Remove(removedPacket);
-                    if (_selectedPacket == removedPacket)
-                        _selectedPacket = _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
-                    if (_lastClickedPacket == removedPacket)
-                        _lastClickedPacket = null;
-                }
             }
+
+            if (processedCount == 0)
+                return;
+
+            // 超出上限时丢弃最旧的包。
+            int excess = _activeSession.Packets.Count - Math.Max(MaxPacketsInSession, 1);
+            if (excess > 0)
+            {
+                for (int i = 0; i < excess; i++)
+                    ForgetPacket(_activeSession.Packets[i]);
+                _activeSession.Packets.RemoveRange(0, excess);
+            }
+
+            _packetsVersion++;
         }
 
-        private void DrawSessionTabs()
+        private void ForgetPacket(PacketInfo packet)
         {
-            ImGui.Text("Sessions:");
-            ImGui.SameLine();
-
-            if (ImGui.BeginTabBar("SessionTabs", ImGuiTabBarFlags.Reorderable | ImGuiTabBarFlags.FittingPolicyScroll | ImGuiTabBarFlags.AutoSelectNewTabs))
-            {
-                for (int i = 0; i < _sessions.Count; i++)
-                {
-                    var session = _sessions[i];
-
-                    bool isOpen = !session.IsActive;
-
-                    var tabFlags = ImGuiTabItemFlags.None;
-                    if (session.IsActive)
-                        tabFlags |= ImGuiTabItemFlags.UnsavedDocument;
-
-                    if (_pendingSessionSwitch == session.SessionId)
-                    {
-                        tabFlags |= ImGuiTabItemFlags.SetSelected;
-                        _pendingSessionSwitch = 0;
-                    }
-
-                    if (session.IsActive)
-                        tabFlags |= ImGuiTabItemFlags.NoCloseWithMiddleMouseButton;
-
-                    bool hasCloseButton = !session.IsActive;
-
-                    if (hasCloseButton)
-                    {
-                        if (ImGui.BeginTabItem($"{session.GetDisplayName()}###Session{session.SessionId}", ref isOpen, tabFlags))
-                        {
-                            if (_currentSession != session)
-                            {
-                                _currentSession = session;
-                                _selectedPacket = null;
-                                _selectedPackets.Clear();
-                                _lastClickedPacket = null;
-                            }
-
-                            ImGui.EndTabItem();
-                        }
-                    }
-                    else
-                    {
-                        if (ImGui.BeginTabItem($"{session.GetDisplayName()}###Session{session.SessionId}", tabFlags))
-                        {
-                            if (_currentSession != session)
-                            {
-                                _currentSession = session;
-                                _selectedPacket = null;
-                                _selectedPackets.Clear();
-                                _lastClickedPacket = null;
-                            }
-
-                            ImGui.EndTabItem();
-                        }
-                    }
-
-                    if (!isOpen && !session.IsActive)
-                    {
-                        if (_sessions.Count > 1)
-                        {
-                            if (_currentSession == session)
-                            {
-                                int nextIndex = i > 0 ? i - 1 : 1;
-                                _currentSession = _sessions[nextIndex];
-                                _selectedPacket = null;
-                                _selectedPackets.Clear();
-                                _lastClickedPacket = null;
-                            }
-
-                            session.Dispose();
-                            _sessions.RemoveAt(i);
-                            break;
-                        }
-                    }
-                }
-
-                ImGui.EndTabBar();
-            }
+            _selectedPackets.Remove(packet);
+            if (_selectedPacket == packet)
+                _selectedPacket = _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
+            if (_lastClickedPacket == packet)
+                _lastClickedPacket = null;
+            if (_contextPacket == packet)
+                _contextPacket = null;
         }
 
-        private void DrawControlPanel()
+        private void ClearSelection()
         {
-            int maxPackets = Plugin.Configuration.MaxPacketsPerSession;
-            ImGui.Text("Max packets per session");
-            ImGui.SameLine();
-            if (ImGui.SliderInt("##max_pkt_per_sess", ref maxPackets, 100, 10000))
-            {
-                Plugin.Configuration.MaxPacketsPerSession = maxPackets;
-                Plugin.Configuration.Save();
-            }
+            _selectedPacket = null;
+            _selectedPackets.Clear();
+            _lastClickedPacket = null;
+            _contextPacket = null;
+        }
 
-            ImGui.Text("Controls");
-            ImGui.SameLine();
+        private void SwitchSession(PacketSession session)
+        {
+            if (_currentSession == session)
+                return;
 
-            if (ImGui.Button(_isPaused ? "Resume" : "Pause"))
-            {
-                _isPaused = !_isPaused;
-            }
+            _currentSession = session;
+            ClearSelection();
+            _packetsVersion++;
+            _scrollToBottom = true;
+        }
 
-            ImGui.SameLine();
+        private void SetCapture(bool enabled)
+        {
+            Plugin.Configuration.CaptureEnabled = enabled;
+            if (Plugin.MyNetRe != null)
+                Plugin.MyNetRe.CaptureEnabled = enabled;
+            Plugin.Configuration.Save();
+            SetStatus(Loc.T(enabled ? "status.captureOn" : "status.captureOff"));
+        }
 
-            if (ImGui.Button("Clear Current"))
-            {
-                _currentSession.Packets.Clear();
-                _selectedPacket = null;
-                _selectedPackets.Clear();
-                _lastClickedPacket = null;
-            }
+        private void StartNewSession()
+        {
+            _activeSession.IsActive = false;
 
-            ImGui.SameLine();
+            _sessionCounter++;
+            var newSession = new PacketSession(DateTime.Now.Ticks, $"Session {_sessionCounter}");
+            _sessions.Add(newSession);
+            _activeSession = newSession;
+            _pendingSessionSwitch = newSession.SessionId;
+            SwitchSession(newSession);
+        }
 
-            if (ImGui.Button("New Session"))
-            {
-                _currentSession.IsActive = false;
+        private void SetStatus(string text, bool isError = false)
+        {
+            _statusText = text;
+            _statusIsError = isError;
+            _statusUntil = DateTime.Now + StatusDuration;
+        }
 
-                _sessionCounter++;
-                var newSession = new PacketSession(DateTime.Now.Ticks, $"Session {_sessionCounter}");
-                _sessions.Add(newSession);
-                _currentSession = newSession;
+        private void RememberForUndo(PacketSession session, List<PacketInfo> packets)
+        {
+            _undoSession = session;
+            _undoPackets = packets;
+            _undoUntil = DateTime.Now + UndoDuration;
+        }
 
-                _pendingSessionSwitch = newSession.SessionId;
+        private bool CanUndo =>
+            _undoPackets != null && _undoSession != null && DateTime.Now < _undoUntil && _sessions.Contains(_undoSession);
 
-                _selectedPacket = null;
-                _selectedPackets.Clear();
-                _lastClickedPacket = null;
-            }
+        private void Undo()
+        {
+            if (!CanUndo)
+                return;
 
-            ImGui.SameLine();
+            var session = _undoSession!;
+            var packets = _undoPackets!;
+            session.Packets.AddRange(packets);
+            session.Packets.Sort((a, b) => a.Timestamp.CompareTo(b.Timestamp));
+            _undoPackets = null;
+            _undoSession = null;
+            _packetsVersion++;
+            SetStatus(Loc.F("status.restored", packets.Count));
+        }
 
-            if (ImGui.Button("Delete Selected"))
-            {
-                DeleteSelectedPackets();
-            }
+        private void ClearCurrentSession()
+        {
+            var count = _currentSession.Packets.Count;
+            if (count == 0)
+                return;
 
-            ImGui.SameLine();
-
-            if (ImGui.Button("复制选中完整包 (JSON)"))
-            {
-                CopySelectedPacketsAsJson();
-            }
-
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.SetTooltip("按时间顺序复制完整包：时间、方向、Opcode、名称、包体大小和原始内容");
-            }
-
-            ImGui.SameLine();
-
-            if (ImGui.Button("Save Log"))
-            {
-                SaveCurrentSessionLog();
-            }
-
-            ImGui.SameLine();
-
-            if (ImGui.Button("Open Log Dir"))
-            {
-                OpenLogDirectory();
-            }
-
-            ImGui.SameLine();
-
-            bool autoScroll = Plugin.Configuration.AutoScroll;
-            if (ImGui.Checkbox("Auto Scroll", ref autoScroll))
-            {
-                Plugin.Configuration.AutoScroll = autoScroll;
-                Plugin.Configuration.Save();
-            }
-
-            ImGui.SameLine();
-
-            bool captureEnabled = Plugin.Configuration.CaptureEnabled;
-            if (ImGui.Checkbox("Capture Enabled", ref captureEnabled))
-            {
-                Plugin.Configuration.CaptureEnabled = captureEnabled;
-                if (Plugin.MyNetRe != null)
-                {
-                    Plugin.MyNetRe.CaptureEnabled = captureEnabled;
-                }
-                Plugin.Configuration.Save();
-            }
-
-            ImGui.SameLine();
-            ImGui.Text($"| Packets: {_currentSession.Packets.Count}");
-            if (_selectedPackets.Count > 0)
-            {
-                ImGui.SameLine();
-                ImGui.TextColored(new Vector4(1f, 0.5f, 0.2f, 1f), $"| Selected: {_selectedPackets.Count}");
-            }
-
-            ImGui.InputTextWithHint("##filter", "Filter Channel / Opcode / TargetID...", ref _filterText, 128);
-
-            ImGui.SameLine();
-
-            bool showSendPackets = Plugin.Configuration.ShowSendPackets;
-            if (ImGui.Checkbox("Show Send", ref showSendPackets))
-            {
-                Plugin.Configuration.ShowSendPackets = showSendPackets;
-                Plugin.Configuration.Save();
-            }
-
-            ImGui.SameLine();
-
-            bool showReceivePackets = Plugin.Configuration.ShowReceivePackets;
-            if (ImGui.Checkbox("Show Receive", ref showReceivePackets))
-            {
-                Plugin.Configuration.ShowReceivePackets = showReceivePackets;
-                Plugin.Configuration.Save();
-            }
-
-            ImGui.SameLine();
-
-            bool showOnlyKnownOpcodes = Plugin.Configuration.ShowOnlyKnownOpcodes;
-            if (ImGui.Checkbox("Show Only Known Opcodes", ref showOnlyKnownOpcodes))
-            {
-                Plugin.Configuration.ShowOnlyKnownOpcodes = showOnlyKnownOpcodes;
-                Plugin.Configuration.Save();
-            }
-
-            var showZone = Plugin.Configuration.ShowZonePackets;
-            var showChat = Plugin.Configuration.ShowChatPackets;
-            var showLobby = Plugin.Configuration.ShowLobbyPackets;
-            var channelFilterChanged = ImGui.Checkbox("Zone", ref showZone);
-            ImGui.SameLine();
-            channelFilterChanged |= ImGui.Checkbox("Chat", ref showChat);
-            ImGui.SameLine();
-            channelFilterChanged |= ImGui.Checkbox("Lobby", ref showLobby);
-            if (channelFilterChanged)
-            {
-                Plugin.Configuration.ShowZonePackets = showZone;
-                Plugin.Configuration.ShowChatPackets = showChat;
-                Plugin.Configuration.ShowLobbyPackets = showLobby;
-                Plugin.Configuration.Save();
-                _selectedPackets.Clear();
-                _lastClickedPacket = null;
-            }
-
-            ImGui.InputTextWithHint("##actorControlIdFilter", "Filter ActorControl Id...", ref _actorControlIdFilterText, 128);
-
-            var logSendPacketOpcodeFilter = Plugin.Configuration.LogSendPacketOpcodeFilter;
-            if (ImGui.InputTextWithHint("##sendStackOpcodeFilter", "Trace Zone Client Opcode callees...", ref logSendPacketOpcodeFilter, 32))
-            {
-                Plugin.Configuration.LogSendPacketOpcodeFilter = logSendPacketOpcodeFilter.Trim();
-                Plugin.Configuration.Save();
-            }
-            ImGui.SameLine();
-            bool logSendPacketNativeCallstack = Plugin.Configuration.LogSendPacketNativeCallstack;
-            if (ImGui.Checkbox("Log Zone Send Native Stack", ref logSendPacketNativeCallstack))
-            {
-                Plugin.Configuration.LogSendPacketNativeCallstack = logSendPacketNativeCallstack;
-                Plugin.Configuration.Save();
-            }
-
-            if (!string.IsNullOrWhiteSpace(_saveLogStatusMessage))
-            {
-                ImGui.TextColored(
-                    _saveLogStatusIsError ? new Vector4(1f, 0.4f, 0.4f, 1f) : new Vector4(0.4f, 0.9f, 0.4f, 1f),
-                    _saveLogStatusMessage);
-            }
+            RememberForUndo(_currentSession, new List<PacketInfo>(_currentSession.Packets));
+            _currentSession.Packets.Clear();
+            ClearSelection();
+            _packetsVersion++;
+            SetStatus(Loc.F("status.cleared", count));
         }
 
         private void DeleteSelectedPackets()
@@ -483,15 +425,13 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             if (_selectedPackets.Count == 0)
                 return;
 
-            // 从当前会话中删除
-            foreach (var packet in _selectedPackets)
-            {
-                _currentSession.Packets.Remove(packet);
-            }
+            var removed = _currentSession.Packets.Where(_selectedPackets.Contains).ToList();
+            _currentSession.Packets.RemoveAll(_selectedPackets.Contains);
+            RememberForUndo(_currentSession, removed);
 
-            _selectedPacket = null;
-            _selectedPackets.Clear();
-            _lastClickedPacket = null;
+            ClearSelection();
+            _packetsVersion++;
+            SetStatus(Loc.F("status.deleted", removed.Count));
         }
 
         private void CopySelectedPacketsAsJson()
@@ -522,286 +462,961 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             var json = JsonSerializer.Serialize(packets, new JsonSerializerOptions { WriteIndented = true });
             ImGui.SetClipboardText(json);
+            SetStatus(Loc.F("status.copiedJson", _selectedPackets.Count));
         }
 
-        private void DrawSplitView()
+        private void CopyText(string text, string what)
         {
-            var availableRegion = ImGui.GetContentRegionAvail();
-
-            ImGui.BeginChild("PacketListPanel", new Vector2(_leftPanelWidth, availableRegion.Y), true);
-            DrawPacketList();
-            ImGui.EndChild();
-
-            ImGui.SameLine();
-
-            DrawSplitter(availableRegion.Y);
-
-            ImGui.SameLine();
-
-            var rightPanelWidth = availableRegion.X - _leftPanelWidth - _splitterWidth;
-            ImGui.BeginChild("PacketDetailPanel", new Vector2(rightPanelWidth, availableRegion.Y), true);
-            DrawPacketDetail();
-            ImGui.EndChild();
+            ImGui.SetClipboardText(text);
+            SetStatus(Loc.F("status.copied", what));
         }
 
-        private void DrawSplitter(float height)
+        // ---------------------------------------------------------------- 小工具
+
+        private static void Tooltip(string text)
         {
-            var splitterPos = ImGui.GetCursorScreenPos();
-            var splitterSize = new Vector2(_splitterWidth, height);
+            if (string.IsNullOrEmpty(text) || !ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                return;
 
-            ImGui.InvisibleButton("Splitter", splitterSize);
+            ImGui.BeginTooltip();
+            ImGui.PushTextWrapPos(ImGui.GetFontSize() * 28f);
+            ImGui.TextUnformatted(text);
+            ImGui.PopTextWrapPos();
+            ImGui.EndTooltip();
+        }
 
-            if (ImGui.IsItemHovered())
+        /// <summary>同一行放得下就接在后面，放不下就自动换行（窗口变窄时工具栏不会被裁掉）。</summary>
+        private void FlowNext(float nextItemWidth)
+        {
+            if (_toolbarFirst)
             {
-                ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeEw);
+                _toolbarFirst = false;
+                return;
             }
 
-            if (ImGui.IsItemActive())
+            ImGui.SameLine();
+            if (ImGui.GetContentRegionAvail().X < nextItemWidth)
+                ImGui.NewLine();
+        }
+
+        private static float CheckboxWidth(string label)
+        {
+            var style = ImGui.GetStyle();
+            return ImGui.GetFrameHeight() + style.ItemInnerSpacing.X + ImGui.CalcTextSize(label).X;
+        }
+
+        private bool ToolButton(string id, FontAwesomeIcon icon, string label, string tooltip,
+            bool enabled = true, Vector4? color = null, bool alwaysLabel = false)
+        {
+            var style = ImGui.GetStyle();
+            bool showLabel = alwaysLabel || !_toolbarCompact;
+            float width = ImGui.GetFrameHeight() + style.FramePadding.X * 2f;
+            if (showLabel)
+                width += ImGui.CalcTextSize(label).X + style.ItemInnerSpacing.X;
+
+            FlowNext(width);
+
+            bool clicked;
+            ImGui.BeginDisabled(!enabled);
+            if (showLabel)
+                clicked = ImGuiComponents.IconButtonWithText(icon, $"{label}###{id}", color);
+            else
+                clicked = ImGuiComponents.IconButton(id, icon, color);
+            ImGui.EndDisabled();
+
+            // 只显示图标时，提示里要带上名称。
+            Tooltip(showLabel ? tooltip : (string.IsNullOrEmpty(tooltip) ? label : $"{label}\n{tooltip}"));
+            return clicked && enabled;
+        }
+
+        private void FlowSeparator()
+        {
+            var width = ImGui.CalcTextSize("|").X;
+            FlowNext(width);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextDisabled("|");
+        }
+
+        private bool FlowCheckbox(string label, ref bool value, string tooltip = "")
+        {
+            FlowNext(CheckboxWidth(label));
+            var changed = ImGui.Checkbox(label, ref value);
+            Tooltip(tooltip);
+            return changed;
+        }
+
+        private static string DirectionLabel(PacketDirection direction) =>
+            Loc.T(direction == PacketDirection.Send ? "dir.send" : "dir.recv");
+
+        // ---------------------------------------------------------------- 工具栏
+
+        private void DrawToolbar()
+        {
+            _toolbarCompact = Plugin.Configuration.CompactToolbar ||
+                              ImGui.GetContentRegionAvail().X < ImGui.GetFontSize() * 52f;
+            _toolbarFirst = true;
+
+            // 抓包开关：主操作，始终带文字；状态同时用图标 + 文字 + 颜色表示。
+            bool capturing = IsCapturing;
+            if (capturing)
             {
-                if (ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+                if (ToolButton("capture", FontAwesomeIcon.Pause, Loc.T("toolbar.pause"), Loc.T("toolbar.pause.tip"), alwaysLabel: true))
+                    SetCapture(false);
+            }
+            else
+            {
+                if (ToolButton("capture", FontAwesomeIcon.Play, Loc.T("toolbar.resume"), Loc.T("toolbar.resume.tip"),
+                        color: new Vector4(0.20f, 0.50f, 0.25f, 1f), alwaysLabel: true))
+                    SetCapture(true);
+            }
+
+            var stateText = Loc.T(capturing ? "state.capturing" : "state.paused");
+            FlowNext(ImGui.CalcTextSize(stateText).X);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(capturing ? OkColor : WarnColor, stateText);
+
+            FlowSeparator();
+
+            if (ToolButton("newSession", FontAwesomeIcon.Plus, Loc.T("toolbar.newSession"), Loc.T("toolbar.newSession.tip")))
+                StartNewSession();
+
+            if (ToolButton("saveLog", FontAwesomeIcon.Save, Loc.T("toolbar.saveLog"), Loc.T("toolbar.saveLog.tip"),
+                    enabled: _currentSession.Packets.Count > 0))
+                SaveCurrentSessionLog();
+
+            if (ToolButton("openLogDir", FontAwesomeIcon.FolderOpen, Loc.T("toolbar.openLogDir"), Loc.T("toolbar.openLogDir.tip")))
+                OpenLogDirectory();
+
+            FlowSeparator();
+
+            int selected = _selectedPackets.Count;
+            if (ToolButton("copyJson", FontAwesomeIcon.Copy, Loc.F("toolbar.copyJson", selected),
+                    Loc.T(selected > 0 ? "toolbar.copyJson.tip" : "toolbar.needSelection.tip"), enabled: selected > 0))
+                CopySelectedPacketsAsJson();
+
+            // 破坏性操作放在最后一组，和常用操作隔开；都可以在状态栏撤销。
+            FlowSeparator();
+
+            if (ToolButton("deleteSelected", FontAwesomeIcon.TrashAlt, Loc.F("toolbar.deleteSelected", selected),
+                    Loc.T(selected > 0 ? "toolbar.deleteSelected.tip" : "toolbar.needSelection.tip"), enabled: selected > 0))
+                DeleteSelectedPackets();
+
+            if (ToolButton("clear", FontAwesomeIcon.Eraser, Loc.T("toolbar.clear"), Loc.T("toolbar.clear.tip"),
+                    enabled: _currentSession.Packets.Count > 0))
+                ClearCurrentSession();
+
+            FlowSeparator();
+
+            // 语言 / 设置：图标是通用的，看不懂当前语言也能找到。
+            bool compactBackup = _toolbarCompact;
+            _toolbarCompact = true;
+            if (ToolButton("language", FontAwesomeIcon.Globe, "Language / 语言 / 言語", ""))
+                ImGui.OpenPopup("LanguagePopup");
+            if (ToolButton("settings", FontAwesomeIcon.Cog, Loc.T("toolbar.settings"), ""))
+                Plugin.ToggleConfigUI();
+            _toolbarCompact = compactBackup;
+
+            if (ImGui.BeginPopup("LanguagePopup"))
+            {
+                DrawLanguageMenuItems(Plugin);
+                ImGui.EndPopup();
+            }
+
+        }
+
+        /// <summary>语言列表：每种语言用它自己的文字显示，选择后立即生效。</summary>
+        public static void DrawLanguageMenuItems(Plugin plugin)
+        {
+            var setting = plugin.Configuration.Language;
+
+            if (ImGui.Selectable($"{Loc.T("lang.auto")}###langAuto", setting == UiLanguage.Auto))
+                SetLanguage(plugin, UiLanguage.Auto);
+
+            foreach (var (language, nativeName) in Loc.Languages)
+            {
+                if (ImGui.Selectable($"{nativeName}###lang{(int)language}", setting == language))
+                    SetLanguage(plugin, language);
+            }
+        }
+
+        public static void SetLanguage(Plugin plugin, UiLanguage language)
+        {
+            plugin.Configuration.Language = language;
+            plugin.Configuration.Save();
+            Loc.Apply(language);
+        }
+
+        // ---------------------------------------------------------------- 过滤栏
+
+        private bool HasActiveFilters()
+        {
+            var cfg = Plugin.Configuration;
+            return !string.IsNullOrWhiteSpace(_filterText) ||
+                   !string.IsNullOrWhiteSpace(_actorControlIdFilterText) ||
+                   !cfg.ShowSendPackets || !cfg.ShowReceivePackets ||
+                   !cfg.ShowZonePackets || !cfg.ShowChatPackets || !cfg.ShowLobbyPackets ||
+                   cfg.ShowOnlyKnownOpcodes;
+        }
+
+        private void ResetFilters()
+        {
+            var cfg = Plugin.Configuration;
+            _filterText = "";
+            _actorControlIdFilterText = "";
+            cfg.ShowSendPackets = true;
+            cfg.ShowReceivePackets = true;
+            cfg.ShowZonePackets = true;
+            cfg.ShowChatPackets = true;
+            cfg.ShowLobbyPackets = true;
+            cfg.ShowOnlyKnownOpcodes = false;
+            cfg.Save();
+        }
+
+        private void DrawFilterBar()
+        {
+            var cfg = Plugin.Configuration;
+            var style = ImGui.GetStyle();
+            _toolbarFirst = true;
+
+            // Ctrl+F 聚焦过滤框
+            if (ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) &&
+                ImGui.GetIO().KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.F, false))
+            {
+                _focusFilter = true;
+            }
+
+            float inputWidth = Math.Clamp(ImGui.GetContentRegionAvail().X * 0.34f,
+                ImGui.GetFontSize() * 10f, ImGui.GetFontSize() * 26f);
+
+            FlowNext(inputWidth);
+            ImGui.SetNextItemWidth(inputWidth);
+            if (_focusFilter)
+            {
+                ImGui.SetKeyboardFocusHere();
+                _focusFilter = false;
+            }
+            ImGui.InputTextWithHint("###filter", Loc.T("filter.hint"), ref _filterText, 256);
+            Tooltip(Loc.T("filter.help"));
+
+            ImGui.SameLine(0, style.ItemInnerSpacing.X);
+            ImGui.BeginDisabled(string.IsNullOrEmpty(_filterText));
+            if (ImGuiComponents.IconButton("clearFilter", FontAwesomeIcon.Times))
+                _filterText = "";
+            ImGui.EndDisabled();
+            Tooltip(Loc.T("filter.clear"));
+
+            ImGui.SameLine(0, style.ItemInnerSpacing.X);
+            ImGuiComponents.HelpMarker(Loc.T("filter.help"));
+
+            FlowSeparator();
+
+            bool send = cfg.ShowSendPackets;
+            if (FlowCheckbox($"{Loc.T("dir.send")}###showSend", ref send, Loc.T("filter.send.tip")))
+            {
+                cfg.ShowSendPackets = send;
+                cfg.Save();
+            }
+
+            bool receive = cfg.ShowReceivePackets;
+            if (FlowCheckbox($"{Loc.T("dir.recv")}###showRecv", ref receive, Loc.T("filter.recv.tip")))
+            {
+                cfg.ShowReceivePackets = receive;
+                cfg.Save();
+            }
+
+            FlowSeparator();
+
+            // 通道名是技术标识，不翻译。
+            bool zone = cfg.ShowZonePackets;
+            if (FlowCheckbox("Zone###showZone", ref zone, Loc.T("filter.zone.tip")))
+            {
+                cfg.ShowZonePackets = zone;
+                cfg.Save();
+            }
+
+            bool chat = cfg.ShowChatPackets;
+            if (FlowCheckbox("Chat###showChat", ref chat, Loc.T("filter.chat.tip")))
+            {
+                cfg.ShowChatPackets = chat;
+                cfg.Save();
+            }
+
+            bool lobby = cfg.ShowLobbyPackets;
+            if (FlowCheckbox("Lobby###showLobby", ref lobby, Loc.T("filter.lobby.tip")))
+            {
+                cfg.ShowLobbyPackets = lobby;
+                cfg.Save();
+            }
+
+            FlowSeparator();
+
+            bool knownOnly = cfg.ShowOnlyKnownOpcodes;
+            if (FlowCheckbox($"{Loc.T("filter.knownOnly")}###knownOnly", ref knownOnly, Loc.T("filter.knownOnly.tip")))
+            {
+                cfg.ShowOnlyKnownOpcodes = knownOnly;
+                cfg.Save();
+            }
+
+            if (HasActiveFilters())
+            {
+                var resetLabel = $"{Loc.T("filter.reset")}###resetFilters";
+                FlowNext(ImGui.CalcTextSize(Loc.T("filter.reset")).X + style.FramePadding.X * 2f);
+                if (ImGui.Button(resetLabel))
+                    ResetFilters();
+                Tooltip(Loc.T("filter.reset.tip"));
+            }
+        }
+
+        // ---------------------------------------------------------------- 高级选项（默认折叠）
+
+        private void DrawAdvancedPanel()
+        {
+            var cfg = Plugin.Configuration;
+            bool active = !string.IsNullOrWhiteSpace(_actorControlIdFilterText) || cfg.LogSendPacketNativeCallstack;
+
+            // 折叠时也要让人知道里面有正在生效的选项。
+            var title = active ? Loc.T("adv.title.active") : Loc.T("adv.title");
+            if (!ImGui.CollapsingHeader($"{title}###advancedPanel"))
+                return;
+
+            var style = ImGui.GetStyle();
+            float inputWidth = Math.Clamp(ImGui.GetContentRegionAvail().X * 0.34f,
+                ImGui.GetFontSize() * 10f, ImGui.GetFontSize() * 26f);
+
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted(Loc.T("adv.actorControl"));
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(inputWidth);
+            ImGui.InputTextWithHint("###actorControlIdFilter", Loc.T("adv.actorControl.hint"), ref _actorControlIdFilterText, 128);
+            Tooltip(Loc.T("adv.actorControl.tip"));
+            ImGui.SameLine(0, style.ItemInnerSpacing.X);
+            ImGui.BeginDisabled(string.IsNullOrEmpty(_actorControlIdFilterText));
+            if (ImGuiComponents.IconButton("clearActorFilter", FontAwesomeIcon.Times))
+                _actorControlIdFilterText = "";
+            ImGui.EndDisabled();
+            Tooltip(Loc.T("filter.clear"));
+
+            bool logStack = cfg.LogSendPacketNativeCallstack;
+            if (ImGui.Checkbox($"{Loc.T("adv.trace")}###logNativeStack", ref logStack))
+            {
+                cfg.LogSendPacketNativeCallstack = logStack;
+                cfg.Save();
+            }
+            Tooltip(Loc.T("adv.trace.tip"));
+
+            ImGui.SameLine();
+            ImGui.BeginDisabled(!logStack);
+            ImGui.SetNextItemWidth(ImGui.GetFontSize() * 12f);
+            var traceFilter = cfg.LogSendPacketOpcodeFilter;
+            if (ImGui.InputTextWithHint("###sendStackOpcodeFilter", Loc.T("adv.trace.hint"), ref traceFilter, 32))
+            {
+                cfg.LogSendPacketOpcodeFilter = traceFilter.Trim();
+                cfg.Save();
+            }
+            ImGui.EndDisabled();
+            Tooltip(Loc.T("adv.trace.hint.tip"));
+
+            ImGui.Separator();
+        }
+
+        // ---------------------------------------------------------------- 会话标签
+
+        private void DrawSessionTabs()
+        {
+            if (!ImGui.BeginTabBar("SessionTabs", ImGuiTabBarFlags.Reorderable | ImGuiTabBarFlags.FittingPolicyScroll | ImGuiTabBarFlags.AutoSelectNewTabs))
+                return;
+
+            for (int i = 0; i < _sessions.Count; i++)
+            {
+                var session = _sessions[i];
+                bool isLive = session == _activeSession;
+
+                var tabFlags = ImGuiTabItemFlags.None;
+                if (_pendingSessionSwitch == session.SessionId)
                 {
-                    _leftPanelWidth += ImGui.GetIO().MouseDelta.X;
-                    _leftPanelWidth = Math.Clamp(_leftPanelWidth, 300f, ImGui.GetContentRegionAvail().X - 300f);
+                    tabFlags |= ImGuiTabItemFlags.SetSelected;
+                    _pendingSessionSwitch = 0;
+                }
+
+                // 正在接收新包的会话带一个小圆点标记，且不能关闭。
+                if (isLive)
+                    tabFlags |= ImGuiTabItemFlags.UnsavedDocument;
+
+                var label = $"{Loc.F("session.tab", session.SessionName, session.Packets.Count)}###Session{session.SessionId}";
+
+                bool isOpen = true;
+                bool tabVisible = isLive
+                    ? ImGui.BeginTabItem(label, tabFlags)
+                    : ImGui.BeginTabItem(label, ref isOpen, tabFlags);
+
+                if (tabVisible)
+                {
+                    SwitchSession(session);
+                    ImGui.EndTabItem();
+                }
+
+                if (!isOpen && !isLive && _sessions.Count > 1)
+                {
+                    if (_currentSession == session)
+                        SwitchSession(_activeSession);
+
+                    if (_undoSession == session)
+                    {
+                        _undoSession = null;
+                        _undoPackets = null;
+                    }
+
+                    session.Dispose();
+                    _sessions.RemoveAt(i);
+                    _packetsVersion++;
+                    break;
                 }
             }
 
-            var drawList = ImGui.GetWindowDrawList();
-            drawList.AddRectFilled(
-                splitterPos,
-                splitterPos + splitterSize,
-                ImGui.GetColorU32(ImGui.IsItemHovered() ? ImGuiCol.ButtonHovered : ImGuiCol.Border)
-            );
+            ImGui.EndTabBar();
         }
+
+        // ---------------------------------------------------------------- 列表 / 详情分栏
+
+        private void DrawSplitView(Vector2 size)
+        {
+            var cfg = Plugin.Configuration;
+            var style = ImGui.GetStyle();
+            float fontSize = ImGui.GetFontSize();
+
+            // 窗口较窄时改为上下排列，小窗口也能用。
+            bool stacked = size.X < fontSize * 46f;
+            float splitter = Math.Max(4f, fontSize * 0.35f);
+
+            float total = stacked
+                ? size.Y - splitter - style.ItemSpacing.Y * 2f
+                : size.X - splitter;
+            float minPane = stacked ? fontSize * 5f : fontSize * 14f;
+            float ratio = Math.Clamp(cfg.ListPanelRatio, 0.15f, 0.85f);
+            float first = total * ratio;
+            if (total > minPane * 2f)
+                first = Math.Clamp(first, minPane, total - minPane);
+            else
+                first = total * 0.5f;
+            first = MathF.Floor(Math.Max(first, 1f));
+            float second = MathF.Floor(Math.Max(total - first, 1f));
+
+            if (stacked)
+            {
+                ImGui.BeginChild("PacketListPanel", new Vector2(size.X, first), true);
+                DrawPacketList();
+                ImGui.EndChild();
+
+                DrawSplitter(new Vector2(size.X, splitter), true, total);
+
+                ImGui.BeginChild("PacketDetailPanel", new Vector2(size.X, second), true);
+                DrawPacketDetail();
+                ImGui.EndChild();
+            }
+            else
+            {
+                ImGui.BeginChild("PacketListPanel", new Vector2(first, size.Y), true);
+                DrawPacketList();
+                ImGui.EndChild();
+
+                ImGui.SameLine(0, 0);
+                DrawSplitter(new Vector2(splitter, size.Y), false, total);
+                ImGui.SameLine(0, 0);
+
+                ImGui.BeginChild("PacketDetailPanel", new Vector2(second, size.Y), true);
+                DrawPacketDetail();
+                ImGui.EndChild();
+            }
+        }
+
+        private void DrawSplitter(Vector2 size, bool stacked, float total)
+        {
+            var cfg = Plugin.Configuration;
+            var pos = ImGui.GetCursorScreenPos();
+
+            ImGui.InvisibleButton("###Splitter", size);
+            bool hovered = ImGui.IsItemHovered();
+            bool active = ImGui.IsItemActive();
+
+            if (hovered || active)
+                ImGui.SetMouseCursor(stacked ? ImGuiMouseCursor.ResizeNs : ImGuiMouseCursor.ResizeEw);
+
+            if (active && total > 1f)
+            {
+                var delta = ImGui.GetIO().MouseDelta;
+                cfg.ListPanelRatio = Math.Clamp(cfg.ListPanelRatio + (stacked ? delta.Y : delta.X) / total, 0.15f, 0.85f);
+            }
+
+            if (ImGui.IsItemDeactivated())
+                cfg.Save();
+
+            // 双击恢复默认比例
+            if (hovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                cfg.ListPanelRatio = 0.5f;
+                cfg.Save();
+            }
+
+            ImGui.GetWindowDrawList().AddRectFilled(pos, pos + size,
+                ImGui.GetColorU32(active ? ImGuiCol.SeparatorActive : hovered ? ImGuiCol.SeparatorHovered : ImGuiCol.Separator));
+        }
+
+        // ---------------------------------------------------------------- 包列表
 
         private void DrawPacketList()
         {
-            ImGui.Text("Packet List (Time Order)");
-            ImGui.SameLine();
-            if (ImGui.Button($"复制选中完整包 JSON ({_selectedPackets.Count})"))
-            {
-                CopySelectedPacketsAsJson();
-            }
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.SetTooltip("复制完整包：时间、方向、Opcode、名称、包体大小和原始内容");
-            }
-            ImGui.Separator();
+            var filtered = GetFilteredPackets();
+            int total = _currentSession.Packets.Count;
 
-            if (ImGui.BeginTable("PacketTable", 7, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable))
+            if (filtered.Count == 0)
             {
-                ImGui.TableSetupColumn("SegType", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Channel", ImGuiTableColumnFlags.WidthFixed, 55f);
-                ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 100f);
-                ImGui.TableSetupColumn("Dir", ImGuiTableColumnFlags.WidthFixed, 60f);
-                ImGui.TableSetupColumn("Opcode", ImGuiTableColumnFlags.WidthFixed, 70f);
-                ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Length", ImGuiTableColumnFlags.WidthFixed, 60f);
+                DrawListEmptyState(total);
+                _listAtBottom = true;
+                return;
+            }
+
+            var style = ImGui.GetStyle();
+            float rowHeight = ImGui.GetTextLineHeight() + style.CellPadding.Y * 2f;
+            float pad = style.CellPadding.X * 2f + ImGui.GetFontSize() * 0.5f;
+
+            var flags = ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuterH | ImGuiTableFlags.RowBg |
+                        ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable | ImGuiTableFlags.Reorderable |
+                        ImGuiTableFlags.Hideable | ImGuiTableFlags.SizingFixedFit;
+
+            if (ImGui.BeginTable("PacketTableV2", 7, flags))
+            {
+                // 列宽按字体大小计算，不写死像素；表头右键可以隐藏 / 显示列，拖动可以调整顺序。
                 ImGui.TableSetupScrollFreeze(0, 1);
+                ImGui.TableSetupColumn($"{Loc.T("col.time")}###colTime", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("00:00:00.000").X + pad);
+                ImGui.TableSetupColumn($"{Loc.T("col.dir")}###colDir", ImGuiTableColumnFlags.WidthFixed,
+                    Math.Max(ImGui.CalcTextSize(Loc.T("dir.send")).X, ImGui.CalcTextSize(Loc.T("dir.recv")).X) + pad);
+                ImGui.TableSetupColumn("Opcode###colOpcode", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("0x0000").X + pad);
+                ImGui.TableSetupColumn($"{Loc.T("col.name")}###colName", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn($"{Loc.T("col.length")}###colLength", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("000000").X + pad);
+                ImGui.TableSetupColumn($"{Loc.T("col.channel")}###colChannel", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("Lobby").X + pad);
+                ImGui.TableSetupColumn($"{Loc.T("col.segment")}###colSegment",
+                    ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.DefaultHide, ImGui.CalcTextSize("KeepAliveResponse").X + pad);
                 ImGui.TableHeadersRow();
 
-                var filteredPackets = GetFilteredPackets();
-
-                for (int i = 0; i < filteredPackets.Count; i++)
+                // 键盘移动选择时，把选中的行滚进可视范围。
+                bool scrolledToIndex = false;
+                if (_scrollToIndex >= 0 && _scrollToIndex < filtered.Count)
                 {
-                    var packet = filteredPackets[i];
+                    float rowTop = _scrollToIndex * rowHeight;
+                    float scrollY = ImGui.GetScrollY();
+                    float minScroll = rowHeight * 2f + (_scrollToIndex + 1) * rowHeight - ImGui.GetWindowHeight();
+                    if (scrollY > rowTop)
+                        ImGui.SetScrollY(rowTop);
+                    else if (scrollY < minScroll)
+                        ImGui.SetScrollY(minScroll);
+                    scrolledToIndex = true;
+                }
+                _scrollToIndex = -1;
 
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-
-                    // 可选择的行 - 支持多选
-                    bool isSelected = _selectedPackets.Contains(packet);
-                    var rowColor = packet.Direction == PacketDirection.Send
-                        ? new Vector4(0.2f, 0.3f, 0.5f, 0.3f)
-                        : new Vector4(0.3f, 0.5f, 0.2f, 0.3f);
-
-                    if (isSelected)
+                // 只绘制可见的行，几千个包也不会卡。
+                EnsureClipper();
+                _clipper.Begin(filtered.Count);
+                while (_clipper.Step())
+                {
+                    for (int i = _clipper.DisplayStart; i < _clipper.DisplayEnd; i++)
                     {
-                        ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(new Vector4(0.85f, 0.1f, 0.1f, 1.0f)));
-                        ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, ImGui.GetColorU32(new Vector4(0.85f, 0.1f, 0.1f, 1.0f)));
-
-                        ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0.9f, 0.1f, 0.1f, 1.0f));
-                        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(1.0f, 0.2f, 0.2f, 1.0f));
-                        ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.95f, 0.15f, 0.15f, 1.0f));
-                    }
-                    else
-                    {
-                        ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(rowColor));
-                    }
-
-                    if (ImGui.Selectable($"##{i}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
-                    {
-                        var io = ImGui.GetIO();
-
-                        int anchorIndex = _lastClickedPacket == null ? -1 : filteredPackets.IndexOf(_lastClickedPacket);
-                        if (io.KeyShift && anchorIndex >= 0)
-                        {
-                            // Shift多选：选择范围
-                            int start = Math.Min(anchorIndex, i);
-                            int end = Math.Max(anchorIndex, i);
-
-                            if (!io.KeyCtrl)
-                                _selectedPackets.Clear();
-
-                            for (int j = start; j <= end; j++)
-                            {
-                                _selectedPackets.Add(filteredPackets[j]);
-                            }
-                        }
-                        else if (io.KeyCtrl)
-                        {
-                            // Ctrl多选：切换选择状态
-                            if (_selectedPackets.Contains(packet))
-                                _selectedPackets.Remove(packet);
-                            else
-                                _selectedPackets.Add(packet);
-                        }
-                        else
-                        {
-                            // 单选：清空其他选择
-                            _selectedPackets.Clear();
-                            _selectedPackets.Add(packet);
-                        }
-
-                        _lastClickedPacket = packet;
-                        _selectedPacket = _selectedPackets.Contains(packet)
-                            ? packet
-                            : _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
-                    }
-
-                    // 右键未选中的包时，先把它设为唯一选中项。
-                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-                    {
-                        if (!_selectedPackets.Contains(packet))
-                        {
-                            _selectedPackets.Clear();
-                            _selectedPackets.Add(packet);
-                            _selectedPacket = packet;
-                            _lastClickedPacket = packet;
-                        }
-                        ImGui.OpenPopup($"PacketContextMenu{i}");
-                    }
-
-                    if (ImGui.BeginPopup($"PacketContextMenu{i}"))
-                    {
-                        if (ImGui.MenuItem("重发此包"))
-                        {
-                            OpenResendWindow(packet);
-                        }
-
-                        if (ImGui.MenuItem($"复制选中完整包为 JSON ({_selectedPackets.Count})"))
-                        {
-                            CopySelectedPacketsAsJson();
-                        }
-
-                        if (ImGui.MenuItem("删除此包"))
-                        {
-                            _currentSession.Packets.Remove(packet);
-                            _selectedPackets.Remove(packet);
-                            if (_selectedPacket == packet)
-                            {
-                                _selectedPacket = _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
-                            }
-                            if (_lastClickedPacket == packet)
-                                _lastClickedPacket = null;
-                        }
-
-                        ImGui.EndPopup();
-                    }
-
-                    ImGui.SameLine();
-                    ImGui.Text(packet.Segment.ToString());
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text(packet.Channel.ToString());
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text(packet.TimeString);
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text(packet.DirectionString);
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text($"0x{packet.Opcode:X4}");
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text(packet.OpcodeName);
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text($"{packet.PayloadLength}");
-
-                    if (isSelected)
-                    {
-                        ImGui.PopStyleColor(3);
+                        if (i >= 0 && i < filtered.Count)
+                            DrawPacketRow(filtered, i);
                     }
                 }
+                _clipper.End();
 
-                if (Plugin.Configuration.AutoScroll && filteredPackets.Count > 0)
+                // 自动滚动：只有停在底部时才跟随最新的包；向上滚动查看时不会被拉回去。
+                bool atBottom = ImGui.GetScrollY() >= ImGui.GetScrollMaxY() - 1f;
+                if (_scrollToBottom)
+                {
+                    ImGui.SetScrollHereY(1.0f);
+                    _scrollToBottom = false;
+                    atBottom = true;
+                }
+                else if (Plugin.Configuration.AutoScroll && atBottom && !scrolledToIndex)
                 {
                     ImGui.SetScrollHereY(1.0f);
                 }
-
-                if (_selectedPackets.Count > 0 && ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) &&
-                    ImGui.GetIO().KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.C) && !ImGui.IsAnyItemActive())
-                {
-                    CopySelectedPacketsAsJson();
-                }
+                _listAtBottom = atBottom;
 
                 ImGui.EndTable();
             }
+
+            if (_openContextMenu)
+            {
+                ImGui.OpenPopup("PacketContextMenu");
+                _openContextMenu = false;
+            }
+
+            if (ImGui.BeginPopup("PacketContextMenu"))
+            {
+                DrawPacketContextMenu();
+                ImGui.EndPopup();
+            }
+
+            HandleListShortcuts(filtered);
         }
+
+        private void DrawListEmptyState(int total)
+        {
+            ImGuiHelpers.ScaledDummy(new Vector2(0, 12));
+            ImGui.PushTextWrapPos(0f);
+
+            if (total > 0)
+            {
+                // 有包但全被过滤掉了：说明原因并给出一键恢复。
+                ImGui.TextColored(WarnColor, Loc.F("list.empty.filtered", total));
+                ImGui.PopTextWrapPos();
+                if (ImGui.Button($"{Loc.T("filter.reset")}###emptyResetFilters"))
+                    ResetFilters();
+                return;
+            }
+
+            if (_currentSession != _activeSession)
+                ImGui.TextDisabled(Loc.T("list.empty.oldSession"));
+            else if (IsCapturing)
+                ImGui.TextDisabled(Loc.T("list.empty.waiting"));
+            else
+                ImGui.TextColored(WarnColor, Loc.T("list.empty.paused"));
+
+            ImGui.PopTextWrapPos();
+        }
+
+        private void DrawPacketRow(List<PacketInfo> filtered, int i)
+        {
+            var packet = filtered[i];
+            bool isSend = packet.Direction == PacketDirection.Send;
+            bool isSelected = _selectedPackets.Contains(packet);
+
+            ImGui.TableNextRow();
+            // 方向只做很淡的底色，选中行用主题自带的高亮色（不再用整行大红）。
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, ImGui.GetColorU32(isSend ? SendRowTint : RecvRowTint));
+
+            ImGui.TableNextColumn();
+            if (ImGui.Selectable($"###pkt{i}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
+                HandleRowClick(filtered, i, packet);
+
+            // 右键未选中的包时，先把它设为唯一选中项。
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            {
+                if (!_selectedPackets.Contains(packet))
+                {
+                    _selectedPackets.Clear();
+                    _selectedPackets.Add(packet);
+                    _selectedPacket = packet;
+                    _lastClickedPacket = packet;
+                }
+                _contextPacket = packet;
+                _openContextMenu = true;
+            }
+
+            ImGui.SameLine(0, 0);
+            ImGui.TextUnformatted(packet.TimeString);
+
+            ImGui.TableNextColumn();
+            ImGui.TextColored(isSend ? SendColor : RecvColor, DirectionLabel(packet.Direction));
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"0x{packet.Opcode:X4}");
+
+            ImGui.TableNextColumn();
+            if (packet.OpcodeName == "Unknown")
+                ImGui.TextDisabled(packet.OpcodeName); // "Unknown" 不翻译：过滤时可以直接按它匹配
+            else
+                ImGui.TextUnformatted(packet.OpcodeName);
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(packet.PayloadLength.ToString(CultureInfo.InvariantCulture));
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(packet.Channel.ToString());
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(packet.Segment.ToString());
+        }
+
+        private void HandleRowClick(List<PacketInfo> filtered, int i, PacketInfo packet)
+        {
+            var io = ImGui.GetIO();
+
+            int anchorIndex = _lastClickedPacket == null ? -1 : filtered.IndexOf(_lastClickedPacket);
+            if (io.KeyShift && anchorIndex >= 0)
+            {
+                // Shift：选择范围
+                int start = Math.Min(anchorIndex, i);
+                int end = Math.Max(anchorIndex, i);
+
+                if (!io.KeyCtrl)
+                    _selectedPackets.Clear();
+
+                for (int j = start; j <= end; j++)
+                    _selectedPackets.Add(filtered[j]);
+            }
+            else if (io.KeyCtrl)
+            {
+                // Ctrl：切换单个
+                if (!_selectedPackets.Remove(packet))
+                    _selectedPackets.Add(packet);
+                _lastClickedPacket = packet;
+            }
+            else
+            {
+                _selectedPackets.Clear();
+                _selectedPackets.Add(packet);
+                _lastClickedPacket = packet;
+            }
+
+            _selectedPacket = _selectedPackets.Contains(packet)
+                ? packet
+                : _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
+        }
+
+        private void SelectSingle(List<PacketInfo> filtered, int index)
+        {
+            if (index < 0 || index >= filtered.Count)
+                return;
+
+            var packet = filtered[index];
+            _selectedPackets.Clear();
+            _selectedPackets.Add(packet);
+            _selectedPacket = packet;
+            _lastClickedPacket = packet;
+            _scrollToIndex = index;
+        }
+
+        private void HandleListShortcuts(List<PacketInfo> filtered)
+        {
+            if (!ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) || ImGui.IsAnyItemActive())
+                return;
+
+            // 记下「列表正拥有键盘焦点」，OnFrameworkUpdate 据此拦截 ↑ / ↓。
+            _listFocusTick = Environment.TickCount64;
+
+            var io = ImGui.GetIO();
+
+            if (io.KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.C, false) && _selectedPackets.Count > 0)
+                CopySelectedPacketsAsJson();
+
+            if (io.KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.A, false))
+            {
+                _selectedPackets.Clear();
+                foreach (var packet in filtered)
+                    _selectedPackets.Add(packet);
+                _selectedPacket ??= filtered.Count > 0 ? filtered[^1] : null;
+            }
+
+            if (ImGui.IsKeyPressed(ImGuiKey.Delete, false) && _selectedPackets.Count > 0)
+                DeleteSelectedPackets();
+
+            if (filtered.Count > 0 && !io.KeyCtrl)
+            {
+                int current = _selectedPacket == null ? -1 : filtered.IndexOf(_selectedPacket);
+                if (ImGui.IsKeyPressed(ImGuiKey.DownArrow, true))
+                    SelectSingle(filtered, current < 0 ? 0 : Math.Min(current + 1, filtered.Count - 1));
+                else if (ImGui.IsKeyPressed(ImGuiKey.UpArrow, true))
+                    SelectSingle(filtered, current < 0 ? filtered.Count - 1 : Math.Max(current - 1, 0));
+            }
+        }
+
+        private void DrawPacketContextMenu()
+        {
+            var packet = _contextPacket;
+            if (packet == null || !_currentSession.Packets.Contains(packet))
+            {
+                ImGui.CloseCurrentPopup();
+                return;
+            }
+
+            int selected = _selectedPackets.Count;
+            bool known = packet.OpcodeName != "Unknown" && !string.IsNullOrWhiteSpace(packet.OpcodeName);
+            var opcodeHex = $"0x{packet.Opcode:X4}";
+            var filterTerm = known ? packet.OpcodeName : opcodeHex;
+
+            ImGui.TextDisabled(known ? $"{packet.OpcodeName}  {opcodeHex}" : opcodeHex);
+            ImGui.Separator();
+
+            if (ImGui.MenuItem($"{Loc.F("menu.copyJson", selected)}###ctxCopyJson", "Ctrl+C"))
+                CopySelectedPacketsAsJson();
+
+            if (ImGui.MenuItem($"{Loc.T("menu.copyHex")}###ctxCopyHex"))
+                CopyText(Convert.ToHexString(packet.GetPayloadData()), Loc.T("what.hex"));
+
+            if (ImGui.MenuItem($"{Loc.F("menu.copyOpcode", opcodeHex)}###ctxCopyOpcode"))
+                CopyText(opcodeHex, opcodeHex);
+
+            if (known && ImGui.MenuItem($"{Loc.F("menu.copyName", packet.OpcodeName)}###ctxCopyName"))
+                CopyText(packet.OpcodeName, packet.OpcodeName);
+
+            ImGui.Separator();
+
+            // 直接从包生成过滤条件，不用手打 Opcode。
+            if (ImGui.MenuItem($"{Loc.F("menu.filterOnly", filterTerm)}###ctxFilterOnly"))
+                _filterText = filterTerm;
+
+            if (ImGui.MenuItem($"{Loc.F("menu.filterExclude", filterTerm)}###ctxFilterExclude"))
+            {
+                _filterText = string.IsNullOrWhiteSpace(_filterText)
+                    ? $"!{filterTerm}"
+                    : $"{_filterText.TrimEnd().TrimEnd(',', '，')}, !{filterTerm}";
+            }
+
+            ImGui.Separator();
+
+            // 只有 Zone 通道的发包可以重发；不可用时置灰并说明原因，而不是点了没反应。
+            bool canResend = packet.Direction == PacketDirection.Send &&
+                             packet.Channel == PacketChannel.Zone &&
+                             packet.Segment == SegmentType.Ipc;
+            ImGui.BeginDisabled(!canResend);
+            if (ImGui.MenuItem($"{Loc.T("menu.resend")}###ctxResend"))
+                OpenResendWindow(packet);
+            ImGui.EndDisabled();
+            if (!canResend)
+                Tooltip(Loc.T("menu.resend.disabled"));
+
+            ImGui.Separator();
+
+            if (ImGui.MenuItem($"{Loc.F("menu.delete", selected)}###ctxDelete", "Del"))
+                DeleteSelectedPackets();
+        }
+
+        // ---------------------------------------------------------------- 状态栏
+
+        private void DrawStatusBar()
+        {
+            var cfg = Plugin.Configuration;
+            int total = _currentSession.Packets.Count;
+            int shown = _filtered.Count;
+            int selected = _selectedPackets.Count;
+
+            bool autoScroll = cfg.AutoScroll;
+            if (ImGui.Checkbox($"{Loc.T("status.autoScroll")}###autoScroll", ref autoScroll))
+            {
+                cfg.AutoScroll = autoScroll;
+                cfg.Save();
+                if (autoScroll)
+                    _scrollToBottom = true;
+            }
+            Tooltip(Loc.T("status.autoScroll.tip"));
+
+            if (!_listAtBottom && shown > 0)
+            {
+                ImGui.SameLine();
+                if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.ArrowDown, $"{Loc.T("status.jumpLatest")}###jumpLatest"))
+                    _scrollToBottom = true;
+                Tooltip(Loc.T("status.jumpLatest.tip"));
+            }
+
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextDisabled("|");
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            if (shown != total)
+                ImGui.TextColored(WarnColor, Loc.F("status.shownOf", shown, total));
+            else
+                ImGui.TextUnformatted(Loc.F("status.total", total));
+
+            if (selected > 0)
+            {
+                ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(Loc.F("status.selected", selected));
+            }
+
+            if (CanUndo)
+            {
+                ImGui.SameLine();
+                if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.Undo, $"{Loc.F("status.undo", _undoPackets!.Count)}###undo"))
+                    Undo();
+            }
+
+            if (!string.IsNullOrEmpty(_statusText) && DateTime.Now < _statusUntil)
+            {
+                ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextDisabled("|");
+                ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(_statusIsError ? ErrorColor : OkColor, _statusText);
+                Tooltip(_statusText);
+            }
+        }
+
+        // ---------------------------------------------------------------- 过滤逻辑
 
         private List<PacketInfo> GetFilteredPackets()
         {
-            return _currentSession.Packets.Where(p =>
+            var cfg = Plugin.Configuration;
+            var key = new FilterKey(
+                _currentSession.SessionId, _packetsVersion, _filterText, _actorControlIdFilterText,
+                cfg.ShowSendPackets, cfg.ShowReceivePackets,
+                cfg.ShowZonePackets, cfg.ShowChatPackets, cfg.ShowLobbyPackets, cfg.ShowOnlyKnownOpcodes);
+
+            // 条件和数据都没变时复用上一帧的结果，不必每帧重新过滤。
+            if (_filterValid && key == _filterKey)
+                return _filtered;
+
+            var tokens = ParseFilterTokens(_filterText);
+            bool hasActorFilter = !string.IsNullOrWhiteSpace(_actorControlIdFilterText);
+            var result = new List<PacketInfo>(_currentSession.Packets.Count);
+
+            foreach (var p in _currentSession.Packets)
             {
-                if (p.Channel == PacketChannel.Zone && !Plugin.Configuration.ShowZonePackets ||
-                    p.Channel == PacketChannel.Chat && !Plugin.Configuration.ShowChatPackets ||
-                    p.Channel == PacketChannel.Lobby && !Plugin.Configuration.ShowLobbyPackets)
-                    return false;
+                if (p.Channel == PacketChannel.Zone && !cfg.ShowZonePackets ||
+                    p.Channel == PacketChannel.Chat && !cfg.ShowChatPackets ||
+                    p.Channel == PacketChannel.Lobby && !cfg.ShowLobbyPackets)
+                    continue;
 
-                if (p.Direction == PacketDirection.Send && !Plugin.Configuration.ShowSendPackets)
-                    return false;
-                if (p.Direction == PacketDirection.Receive && !Plugin.Configuration.ShowReceivePackets)
-                    return false;
+                if (p.Direction == PacketDirection.Send && !cfg.ShowSendPackets)
+                    continue;
+                if (p.Direction == PacketDirection.Receive && !cfg.ShowReceivePackets)
+                    continue;
 
-                if (Plugin.Configuration.ShowOnlyKnownOpcodes && p.OpcodeName == "Unknown")
-                    return false;
+                if (cfg.ShowOnlyKnownOpcodes && p.OpcodeName == "Unknown")
+                    continue;
 
-                if (!string.IsNullOrWhiteSpace(_actorControlIdFilterText) &&
-                    !MatchesActorControlIdFilter(p, _actorControlIdFilterText))
-                {
-                    return false;
-                }
+                if (hasActorFilter && !MatchesActorControlIdFilter(p, _actorControlIdFilterText))
+                    continue;
 
-                if (!string.IsNullOrWhiteSpace(_filterText))
-                {
-                    return MatchesPacketFilter(p, _filterText);
-                }
+                if (tokens.Count > 0 && !MatchesPacketFilter(p, tokens))
+                    continue;
 
-                return true;
-            }).ToList();
+                result.Add(p);
+            }
+
+            _filtered = result;
+            _filterKey = key;
+            _filterValid = true;
+            return result;
         }
 
-        private static bool MatchesPacketFilter(PacketInfo packet, string filterText)
+        private static List<FilterToken> ParseFilterTokens(string filterText)
         {
-            var tokens = filterText
-                .Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var tokens = new List<FilterToken>();
+            if (string.IsNullOrWhiteSpace(filterText))
+                return tokens;
 
-            if (tokens.Length == 0)
-                return true;
+            foreach (var token in filterText.Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var isExclude = token.StartsWith('!') || token.StartsWith('！');
+                var term = isExclude ? token[1..].Trim() : token;
+                if (term.Length > 0)
+                    tokens.Add(new FilterToken(isExclude, term));
+            }
 
+            return tokens;
+        }
+
+        private static bool MatchesPacketFilter(PacketInfo packet, List<FilterToken> tokens)
+        {
             bool hasIncludeToken = false;
             bool matchedIncludeToken = false;
 
             foreach (var token in tokens)
             {
-                var isExclude = token.StartsWith('!');
-                var term = isExclude ? token[1..].Trim() : token;
-                if (term.Length == 0)
-                    continue;
-
-                var matches = MatchesPacketFilterToken(packet, term);
-                if (isExclude)
+                var matches = MatchesPacketFilterToken(packet, token.Term);
+                if (token.Exclude)
                 {
                     if (matches)
                         return false;
@@ -838,7 +1453,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             return TryParseUnsignedIntKeyword(keyword, out var targetId) && packet.TargetID == targetId;
         }
-
         private void SaveCurrentSessionLog()
         {
             try
@@ -850,13 +1464,11 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
                 File.WriteAllLines(filePath, _currentSession.Packets.Select(FormatPacketLogLine));
 
-                _saveLogStatusIsError = false;
-                _saveLogStatusMessage = $"Saved {_currentSession.Packets.Count} packets to {filePath}";
+                SetStatus(Loc.F("status.savedLog", _currentSession.Packets.Count, fileName));
             }
             catch (Exception ex)
             {
-                _saveLogStatusIsError = true;
-                _saveLogStatusMessage = $"Save failed: {ex.Message}";
+                SetStatus(Loc.F("status.saveFailed", ex.Message), true);
             }
         }
 
@@ -871,18 +1483,11 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     UseShellExecute = true
                 });
 
-                _saveLogStatusIsError = false;
-                _saveLogStatusMessage = $"Opened log directory: {logDirectory}";
-            }
-            catch (Win32Exception ex)
-            {
-                _saveLogStatusIsError = true;
-                _saveLogStatusMessage = $"Open log dir failed: {ex.Message}";
+                SetStatus(Loc.T("status.openedLogDir"));
             }
             catch (Exception ex)
             {
-                _saveLogStatusIsError = true;
-                _saveLogStatusMessage = $"Open log dir failed: {ex.Message}";
+                SetStatus(Loc.F("status.openLogDirFailed", ex.Message), true);
             }
         }
 
@@ -1019,50 +1624,46 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             actorControlId = BitConverter.ToUInt16(packet.RawData, packetHeaderSize);
             return true;
         }
+        // ---------------------------------------------------------------- 详情面板
 
         private void DrawPacketDetail()
         {
-            if (_selectedPacket == null)
+            var packet = _selectedPacket;
+            if (packet == null || packet.RawData == null)
             {
-                ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1f), "Select a packet from the left list to view details.");
+                // 空状态：告诉用户下一步做什么，而不是留一片空白。
+                ImGuiHelpers.ScaledDummy(new Vector2(0, 12));
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextDisabled(Loc.T("detail.empty"));
+                ImGui.Spacing();
+                ImGui.TextDisabled(Loc.T("detail.empty.tips"));
+                ImGui.PopTextWrapPos();
                 return;
             }
 
-            var packet = _selectedPacket;
+            bool isSend = packet.Direction == PacketDirection.Send;
+            bool known = packet.OpcodeName != "Unknown" && !string.IsNullOrWhiteSpace(packet.OpcodeName);
 
-            ImGui.Text($"Packet Detail - {packet.OpcodeName}");
-            ImGui.Separator();
+            ImGui.TextColored(isSend ? SendColor : RecvColor, DirectionLabel(packet.Direction));
+            ImGui.SameLine();
+            ImGui.TextUnformatted(known ? packet.OpcodeName : "Unknown");
+            ImGui.SameLine();
+            ImGui.TextDisabled($"0x{packet.Opcode:X4}");
 
-            ImGui.Text($"Time: {packet.Timestamp:yyyy-MM-dd HH:mm:ss.fff}");
-            ImGui.Text($"Direction: {packet.DirectionString}");
-            ImGui.Text($"Channel: {packet.Channel}");
-            ImGui.Text($"Opcode: 0x{packet.Opcode:X4} ({packet.Opcode})");
-            ImGui.Text($"OpcodeName: {packet.OpcodeName}");
-            ImGui.Text($"Length: {packet.PayloadLength} bytes (0x{packet.PayloadLength:X} bytes)");
-            ImGui.Text($"Length (with IPC): {packet.PacketLength} bytes (0x{packet.PacketLength:X} bytes)");
-
-            if (packet.Direction == PacketDirection.Send)
-            {
-                ImGui.Text($"Priority: {packet.Priority}");
-            }
-            else
-            {
-                ImGui.Text($"TargetID: 0x{packet.TargetID:X8}");
-            }
-
-            ImGui.Separator();
+            if (ImGui.CollapsingHeader($"{Loc.T("detail.summary")}###detailSummary", ImGuiTreeNodeFlags.DefaultOpen))
+                DrawPacketSummary(packet);
 
             if (ImGui.BeginTabBar("PacketDetailTabs"))
             {
-                if (ImGui.BeginTabItem("Hex"))
+                if (ImGui.BeginTabItem($"{Loc.T("detail.tab.struct")}###tabStruct"))
                 {
-                    DrawHexView(packet);
+                    DrawStructView(packet);
                     ImGui.EndTabItem();
                 }
 
-                if (ImGui.BeginTabItem("Struct"))
+                if (ImGui.BeginTabItem($"{Loc.T("detail.tab.hex")}###tabHex"))
                 {
-                    DrawStructView(packet);
+                    DrawHexView(packet);
                     ImGui.EndTabItem();
                 }
 
@@ -1070,159 +1671,388 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             }
         }
 
+        private void DrawPacketSummary(PacketInfo packet)
+        {
+            // 宽度够就排两组「名称 / 值」，窄了就只排一组。
+            int pairs = ImGui.GetContentRegionAvail().X > ImGui.GetFontSize() * 32f ? 2 : 1;
+
+            if (!ImGui.BeginTable("PacketSummary", pairs * 2, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoSavedSettings))
+                return;
+
+            for (int i = 0; i < pairs; i++)
+            {
+                ImGui.TableSetupColumn($"###sumLabel{i}", ImGuiTableColumnFlags.WidthFixed);
+                ImGui.TableSetupColumn($"###sumValue{i}", ImGuiTableColumnFlags.WidthStretch);
+            }
+
+            SummaryItem("time", Loc.T("detail.time"), packet.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+            SummaryItem("opcode", "Opcode", $"0x{packet.Opcode:X4} ({packet.Opcode})");
+            SummaryItem("channel", Loc.T("detail.channel"), $"{packet.Channel} / {packet.Segment}");
+            SummaryItem("length", Loc.T("detail.length"), $"{packet.PayloadLength} (0x{packet.PayloadLength:X})");
+            SummaryItem("totalLength", Loc.T("detail.totalLength"), $"{packet.PacketLength} (0x{packet.PacketLength:X})");
+            SummaryItem("source", "SourceID", $"0x{packet.SourceID:X8}");
+            SummaryItem("target", "TargetID", $"0x{packet.TargetID:X8}");
+            if (packet.Direction == PacketDirection.Send)
+                SummaryItem("priority", "Priority", packet.Priority.ToString(CultureInfo.InvariantCulture));
+
+            ImGui.EndTable();
+        }
+
+        private void SummaryItem(string id, string label, string value)
+        {
+            ImGui.TableNextColumn();
+            ImGui.TextDisabled(label);
+
+            ImGui.TableNextColumn();
+            if (ImGui.Selectable($"{value}###sum_{id}"))
+                CopyText(value, label);
+            Tooltip(Loc.T("common.clickToCopy"));
+        }
+
+        // ---------------------------------------------------------------- 十六进制
+
+        private string[] GetHexLines(PacketInfo packet, bool includeHeader)
+        {
+            if (_hexCachePacket == packet && _hexCacheHeader == includeHeader)
+                return _hexCacheLines;
+
+            _hexCachePacket = packet;
+            _hexCacheHeader = includeHeader;
+            _hexCacheLines = packet.GetHexDump(includeHeader)
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            return _hexCacheLines;
+        }
+
+        private static byte[] GetViewBytes(PacketInfo packet, bool includeHeader) =>
+            includeHeader ? packet.RawData : packet.GetPayloadData().ToArray();
+
+        private void DrawHexToolbar(PacketInfo packet)
+        {
+            _toolbarFirst = true;
+
+            bool header = _showHexHeader;
+            if (FlowCheckbox($"{Loc.T("hex.showHeader")}###hexShowHeader", ref header, Loc.T("hex.showHeader.tip")))
+                _showHexHeader = header;
+
+            bool compactBackup = _toolbarCompact;
+            _toolbarCompact = false;
+
+            if (ToolButton("copyHexDump", FontAwesomeIcon.Copy, Loc.T("hex.copyDump"), Loc.T("hex.copyDump.tip")))
+                CopyText(string.Join(Environment.NewLine, GetHexLines(packet, _showHexHeader)), Loc.T("hex.copyDump"));
+
+            if (ToolButton("copyCSharp", FontAwesomeIcon.Copy, "C# byte[]", Loc.T("hex.copyCSharp.tip")))
+            {
+                var bytes = GetViewBytes(packet, _showHexHeader);
+                CopyText("byte[] data = new byte[] { " + string.Join(", ", bytes.Select(b => $"0x{b:X2}")) + " };", "C# byte[]");
+            }
+
+            if (ToolButton("copyRawHex", FontAwesomeIcon.Copy, Loc.T("hex.copyRaw"), Loc.T("hex.copyRaw.tip")))
+                CopyText(Convert.ToHexString(GetViewBytes(packet, _showHexHeader)), Loc.T("hex.copyRaw"));
+
+            _toolbarCompact = compactBackup;
+        }
+
         private void DrawHexView(PacketInfo packet)
         {
-            ImGui.Checkbox("Show Header", ref _showHexHeader);
+            DrawHexToolbar(packet);
+            DrawHexPane("HexDumpChild", packet, new Vector2(0, 0), -1, 0);
+        }
 
-            var hexDump = packet.GetHexDump(_showHexHeader);
-            var rawBytes = _showHexHeader
-                ? packet.RawData
-                : packet.GetPayloadData().ToArray();
+        /// <summary>
+        /// 十六进制视图。highlightStart / highlightLength 是要高亮的字节范围（相对当前显示的数据）。
+        /// 每行格式见 PacketInfo.GetHexDump："XXXX: " + 16 个 "XX "（第 8 个后多一个空格）+ " " + ASCII。
+        /// </summary>
+        private void DrawHexPane(string id, PacketInfo packet, Vector2 size, int highlightStart, int highlightLength)
+        {
+            var lines = GetHexLines(packet, _showHexHeader);
 
-            ImGui.BeginChild("HexDumpChild", new Vector2(0, -30), true, ImGuiWindowFlags.HorizontalScrollbar);
-            ImGui.PushFont(ImGui.GetIO().Fonts.Fonts[0]);
-            ImGui.TextUnformatted(hexDump);
+            ImGui.BeginChild(id, size, true, ImGuiWindowFlags.HorizontalScrollbar);
+            ImGui.PushFont(UiBuilder.MonoFont);
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
+
+            float lineHeight = ImGui.GetTextLineHeight();
+            float charWidth = ImGui.CalcTextSize("0").X;
+            var drawList = ImGui.GetWindowDrawList();
+            uint highlight = ImGui.GetColorU32(HighlightColor);
+            int highlightEnd = highlightStart + highlightLength;
+
+            // 高亮的字段不在可视范围内时，滚动过去。
+            if (highlightLength > 0 && highlightStart != _lastScrolledHighlight)
+            {
+                float y = highlightStart / 16 * lineHeight;
+                float scrollY = ImGui.GetScrollY();
+                if (y < scrollY || y + lineHeight * 2f > scrollY + ImGui.GetWindowHeight())
+                    ImGui.SetScrollY(Math.Max(0f, y - lineHeight));
+                _lastScrolledHighlight = highlightStart;
+            }
+            else if (highlightLength <= 0)
+            {
+                _lastScrolledHighlight = -1;
+            }
+
+            EnsureClipper();
+            _clipper.Begin(lines.Length, lineHeight);
+            while (_clipper.Step())
+            {
+                for (int i = _clipper.DisplayStart; i < _clipper.DisplayEnd; i++)
+                {
+                    if (i < 0 || i >= lines.Length)
+                        continue;
+
+                    if (highlightLength > 0)
+                    {
+                        int lineStart = i * 16;
+                        int from = Math.Max(highlightStart, lineStart);
+                        int to = Math.Min(highlightEnd, lineStart + 16);
+                        if (from < to)
+                        {
+                            var pos = ImGui.GetCursorScreenPos();
+                            for (int j = from - lineStart; j < to - lineStart; j++)
+                            {
+                                float hexX = pos.X + (6 + j * 3 + (j >= 8 ? 1 : 0)) * charWidth;
+                                drawList.AddRectFilled(new Vector2(hexX, pos.Y), new Vector2(hexX + charWidth * 2f, pos.Y + lineHeight), highlight);
+
+                                float asciiX = pos.X + (56 + j) * charWidth;
+                                drawList.AddRectFilled(new Vector2(asciiX, pos.Y), new Vector2(asciiX + charWidth, pos.Y + lineHeight), highlight);
+                            }
+                        }
+                    }
+
+                    ImGui.TextUnformatted(lines[i]);
+                }
+            }
+            _clipper.End();
+
+            ImGui.PopStyleVar();
             ImGui.PopFont();
             ImGui.EndChild();
+        }
 
-            if (ImGui.Button("Copy Hex Dump"))
+        private void EnsureClipper()
+        {
+            if (_clipperCreated)
+                return;
+
+            _clipper = ImGui.ImGuiListClipper();
+            _clipperCreated = true;
+        }
+
+        // ---------------------------------------------------------------- 结构体
+
+        private static string BuildStructTemplate(string opcodeName)
+        {
+            var name = string.IsNullOrWhiteSpace(opcodeName) || opcodeName == "Unknown" ? "YourOpcodeName" : opcodeName;
+            return "[StructLayout(LayoutKind.Explicit, Size = 0x...)]\n" +
+                   $"public unsafe struct {name}\n" +
+                   "{\n" +
+                   "    [FieldOffset(0x00)] public ushort Field1;\n" +
+                   "    // ...\n" +
+                   "}";
+        }
+
+        private List<PacketFieldEntry> GetStructFields(Type structType)
+        {
+            if (!_fieldCache.TryGetValue(structType, out var fields))
             {
-                ImGui.SetClipboardText(hexDump);
+                fields = PacketFieldFlattener.Flatten(structType);
+                _fieldCache[structType] = fields;
             }
 
-            ImGui.SameLine();
+            return fields;
+        }
 
-            if (ImGui.Button("Copy as C# byte[]"))
+        private static int GetFieldByteSize(Type type)
+        {
+            try
             {
-                var byteArrayStr = "byte[] data = new byte[] { " +
-                    string.Join(", ", rawBytes.Select(b => $"0x{b:X2}")) + " };";
-                ImGui.SetClipboardText(byteArrayStr);
+                if (type.IsEnum)
+                    type = Enum.GetUnderlyingType(type);
+                if (type == typeof(bool))
+                    return 1;
+                if (type == typeof(char))
+                    return 2;
+
+                var size = Marshal.SizeOf(type);
+                return size > 0 ? size : 1;
             }
+            catch
+            {
+                return 1;
+            }
+        }
+
+        private string FormatFieldValue(PacketInfo packet, Type structType, PacketFieldEntry entry, int headerOffset, out bool isError)
+        {
+            isError = false;
+            var field = entry.Field;
+
+            try
+            {
+                var fieldOffset = entry.Offset + headerOffset;
+
+                if (PacketFieldFlattener.IsFixedArrayLike(field.FieldType))
+                    return ReadFieldValue(packet.RawData, fieldOffset, field.FieldType, field.Name, structType);
+
+                var value = ReadFieldValue(field.FieldType, packet.RawData, fieldOffset);
+
+                if (field.FieldType == typeof(ushort) && field.Name.Contains("facing", StringComparison.OrdinalIgnoreCase))
+                {
+                    var rawFacing = (ushort)value;
+                    var decodedFacing = CoordinateConverter.DecodeUShortHeading(rawFacing);
+                    return $"0x{rawFacing:X4} ({decodedFacing:F6} rad)";
+                }
+
+                if (field.FieldType.IsEnum)
+                {
+                    var name = Enum.GetName(field.FieldType, value) ?? value.ToString();
+                    var underlying = Enum.GetUnderlyingType(field.FieldType);
+                    var numeric = Convert.ChangeType(value, underlying);
+                    return $"{name} ({numeric})";
+                }
+
+                if (TryFormatWrapperDisplayValue(value, field.FieldType, out var wrapperDisplay))
+                    return wrapperDisplay;
+
+                return value?.ToString() ?? string.Empty;
+            }
+            catch (Exception e)
+            {
+                isError = true;
+                return e.InnerException?.Message ?? e.Message;
+            }
+        }
+
+        private (string Value, bool IsError)[] GetFieldValues(PacketInfo packet, Type structType, List<PacketFieldEntry> fields, int headerOffset)
+        {
+            // 字段值只在换了包 / 换了结构体时重新读取，不必每帧反射。
+            if (_fieldValuesPacket == packet && _fieldValuesType == structType && _fieldValues.Length == fields.Count)
+                return _fieldValues;
+
+            var values = new (string Value, bool IsError)[fields.Count];
+            for (int i = 0; i < fields.Count; i++)
+            {
+                var text = FormatFieldValue(packet, structType, fields[i], headerOffset, out var isError);
+                values[i] = (text, isError);
+            }
+
+            _fieldValuesPacket = packet;
+            _fieldValuesType = structType;
+            _fieldValues = values;
+            return values;
         }
 
         private void DrawStructView(PacketInfo packet)
         {
             var structType = FindStructType(packet.OpcodeName);
+            var avail = ImGui.GetContentRegionAvail();
+            float fontSize = ImGui.GetFontSize();
 
             if (structType == null)
             {
-                ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), $"No struct type found: {packet.OpcodeName}");
-                ImGui.Text("No struct mapping found for this opcode.");
-                ImGui.TextWrapped($"[StructLayout(LayoutKind.Explicit, Size = 0x...)]\npublic unsafe struct {packet.OpcodeName}\n{{\n    [FieldOffset(0x00)] public ushort Field1;\n    // ...\n}}");
+                // 没有结构体定义：说明原因、给出模板，下面仍然显示十六进制数据。
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(WarnColor, Loc.F("struct.notFound", packet.OpcodeName));
+                ImGui.TextDisabled(Loc.T("struct.notFound.hint"));
+                ImGui.PopTextWrapPos();
+
+                var template = BuildStructTemplate(packet.OpcodeName);
+                if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.Copy, $"{Loc.T("struct.copyTemplate")}###copyStructTemplate"))
+                    CopyText(template, Loc.T("struct.copyTemplate"));
+                Tooltip(template);
+
+                DrawHexToolbar(packet);
+                DrawHexPane("StructHexChild", packet, new Vector2(0, 0), -1, 0);
                 return;
             }
 
             int headerOffset = packet.PacketHeaderSize;
+            var fields = GetStructFields(structType);
 
-            ImGui.TextColored(new Vector4(0.4f, 0.8f, 0.4f, 1f), $"Struct Found: {structType.Name}");
+            ImGui.TextColored(OkColor, structType.Name);
             ImGui.SameLine();
-            ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), "Struct display may be inaccurate for receive packets; adjust manually if needed.");
-            ImGui.Text($"Struct size: {Marshal.SizeOf(structType)} bytes");
-            if (headerOffset > 0)
-            {
-                string directionStr = packet.Direction == PacketDirection.Receive ? "Recv" : "Send";
-                ImGui.TextColored(new Vector4(0.7f, 0.7f, 1f, 1f), $"{directionStr} header offset: +0x{headerOffset:X2} ({headerOffset}) bytes");
-            }
-
-            ImGui.Spacing();
-            ImGui.Separator();
-            ImGui.Spacing();
-
-            var fields = PacketFieldFlattener.Flatten(structType);
+            ImGui.TextDisabled(headerOffset > 0
+                ? Loc.F("struct.info.header", GetTypeSizeSafe(structType, 0), fields.Count, headerOffset)
+                : Loc.F("struct.info", GetTypeSizeSafe(structType, 0), fields.Count));
+            ImGui.SameLine();
+            ImGuiComponents.HelpMarker(Loc.T("struct.help"));
 
             if (fields.Count == 0)
             {
-                ImGui.TextColored(new Vector4(1f, 0.7f, 0.3f, 1f), "No fields defined in struct.");
+                ImGui.TextColored(WarnColor, Loc.T("struct.noFields"));
+                DrawHexPane("StructHexChild", packet, new Vector2(0, 0), -1, 0);
                 return;
             }
 
-            ImGui.Text($"Field Count: {fields.Count}");
-            ImGui.Spacing();
+            var values = GetFieldValues(packet, structType, fields, headerOffset);
 
-            ImGui.BeginChild("StructFieldsChild", new Vector2(0, 0), true);
+            // 上面是字段表，下面是十六进制；高度不够时只显示字段表。
+            avail = ImGui.GetContentRegionAvail();
+            bool showHex = avail.Y > fontSize * 14f;
+            float tableHeight = showHex ? MathF.Floor(avail.Y * 0.6f) : avail.Y;
 
-            ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, new Vector2(8f, 6f));
-            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(8f, 4f));
+            _highlightStart = -1;
+            _highlightLength = 0;
 
-            if (ImGui.BeginTable("StructFields", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable))
+            var style = ImGui.GetStyle();
+            float pad = style.CellPadding.X * 2f + fontSize * 0.5f;
+            var flags = ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuterH | ImGuiTableFlags.RowBg |
+                        ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable | ImGuiTableFlags.SizingFixedFit;
+
+            if (ImGui.BeginTable("StructFieldsV2", 4, flags, new Vector2(0, tableHeight)))
             {
-                ImGui.TableSetupColumn("Offset", ImGuiTableColumnFlags.WidthFixed, 80f);
-                ImGui.TableSetupColumn("Field", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 120f);
-                ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthFixed, 180f);
+                ImGui.TableSetupScrollFreeze(0, 1);
+                ImGui.TableSetupColumn($"{Loc.T("struct.col.offset")}###colOffset", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("0x0000").X + pad);
+                ImGui.TableSetupColumn($"{Loc.T("struct.col.field")}###colField", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+                ImGui.TableSetupColumn($"{Loc.T("struct.col.type")}###colType", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("UInt16Array").X + pad);
+                ImGui.TableSetupColumn($"{Loc.T("struct.col.value")}###colValue", ImGuiTableColumnFlags.WidthStretch, 1.2f);
                 ImGui.TableHeadersRow();
 
-                foreach (var entry in fields)
+                for (int i = 0; i < fields.Count; i++)
                 {
-                    var field = entry.Field;
-                    var offset = entry.Offset;
+                    var entry = fields[i];
+                    var (value, isError) = values[i];
 
                     ImGui.TableNextRow();
                     ImGui.TableNextColumn();
-                    ImGui.Text($"0x{offset:X2}");
 
-                    ImGui.TableNextColumn();
-                    ImGui.Text(entry.Path);
+                    // 整行可点：点击复制值，悬停时在下方十六进制里高亮这个字段占用的字节。
+                    if (ImGui.Selectable($"###fld{i}", false, ImGuiSelectableFlags.SpanAllColumns))
+                        CopyText(value, entry.Path);
 
-                    ImGui.TableNextColumn();
-                    ImGui.Text(field.FieldType.Name);
-
-                    ImGui.TableNextColumn();
-
-                    try
+                    if (ImGui.IsItemHovered())
                     {
-                        var lowerFieldName = field.Name.ToLowerInvariant();
-                        var fieldOffset = offset + headerOffset;
+                        _highlightStart = entry.Offset + (_showHexHeader ? headerOffset : 0);
+                        _highlightLength = GetFieldByteSize(entry.FieldType);
 
-                        if (PacketFieldFlattener.IsFixedArrayLike(field.FieldType))
-                        {
-                            var displayValue = ReadFieldValue(packet.RawData, fieldOffset, field.FieldType, field.Name, structType);
-                            ImGui.Text(displayValue);
-                            continue;
-                        }
-
-                        var k = ReadFieldValue(field.FieldType, packet.RawData, offset + headerOffset);
-
-                        if (field.FieldType == typeof(ushort) && lowerFieldName.Contains("facing"))
-                        {
-                            var rawFacing = (ushort)k;
-                            var decodedFacing = CoordinateConverter.DecodeUShortHeading(rawFacing);
-                            ImGui.Text($"0x{rawFacing:X4} ({decodedFacing:F6} rad)");
-                            continue;
-                        }
-
-                        if (field.FieldType.IsEnum)
-                        {
-                            var name = Enum.GetName(field.FieldType, k) ?? k.ToString();
-                            var underlying = Enum.GetUnderlyingType(field.FieldType);
-                            var numeric = Convert.ChangeType(k, underlying);
-                            ImGui.Text($"{name} ({numeric})");
-                        }
-                        else if (TryFormatWrapperDisplayValue(k, field.FieldType, out var wrapperDisplay))
-                        {
-                            ImGui.Text(wrapperDisplay);
-                        }
-                        else
-                        {
-                            ImGui.Text(k.ToString());
-                        }
-
-
+                        ImGui.BeginTooltip();
+                        ImGui.TextUnformatted($"{entry.Path}  ({entry.FieldType.Name})");
+                        ImGui.TextUnformatted(value);
+                        ImGui.TextDisabled(Loc.T("common.clickToCopy"));
+                        ImGui.EndTooltip();
                     }
-                    catch (Exception e)
-                    {
-                        ImGui.TextColored(new Vector4(1f, 0f, 0f, 1f), $"{e.Message}");
-                    }
+
+                    ImGui.SameLine(0, 0);
+                    ImGui.TextUnformatted($"0x{entry.Offset:X2}");
+
+                    ImGui.TableNextColumn();
+                    ImGui.TextUnformatted(entry.Path);
+
+                    ImGui.TableNextColumn();
+                    ImGui.TextDisabled(entry.FieldType.Name);
+
+                    ImGui.TableNextColumn();
+                    if (isError)
+                        ImGui.TextColored(ErrorColor, value);
+                    else
+                        ImGui.TextUnformatted(value);
                 }
 
                 ImGui.EndTable();
             }
 
-            ImGui.PopStyleVar(2);
-
-            ImGui.EndChild();
+            if (showHex)
+                DrawHexPane("StructHexChild", packet, new Vector2(0, 0), _highlightStart, _highlightLength);
         }
-
 
         public static object ReadFieldValue(Type type, byte[] data, int offset)
         {

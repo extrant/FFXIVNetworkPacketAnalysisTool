@@ -1,453 +1,336 @@
 using System;
-using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
-using System.Reflection.Emit;
-using System.Runtime.InteropServices;
-using Dalamud.Hooking;
-using Dalamud.Interface.Windowing;
+using System.Reflection;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using Dalamud.Interface.Components;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Windowing;
+using Dalamud.Utility;
 using FFXIVNetworkPacketAnalysisTool.Utils;
 
 namespace FFXIVNetworkPacketAnalysisTool.Windows;
 
-public unsafe class ConfigWindow : Window, IDisposable
+/// <summary>
+/// 设置窗口：语言 / 界面、抓包、Opcode 数据来源、快捷键说明、关于。
+/// 所有设置修改后立即生效并保存，不需要「应用」按钮。
+/// </summary>
+public class ConfigWindow : Window, IDisposable
 {
-    private Configuration Configuration;
-    private Plugin Plugin;
+    private const string WindowId = "###FFXIVNPAToolSettings";
 
-    // 动画时间
-    private float _animationTime = 0f;
-    private int _selectedTab = 0;
+    private const string RepoUrl = "https://github.com/extrant/FFXIVNetworkPacketAnalysisTool";
+    private const string YarukonUrl = "https://github.com/Yarukon";
+    private const string OpcodeRepoUrl = "https://github.com/Yarukon/FFXIVNetworkOpcodes";
+    private const string DiscordUrl = "https://discord.gg/g8QKPAnCBa";
 
-    // 更新日志数据
-    private readonly List<ChangelogEntry> _changelog = new List<ChangelogEntry>
+    private static readonly Vector4 WarnColor = new(1.00f, 0.76f, 0.30f, 1f);
+
+    private readonly Plugin Plugin;
+    private Configuration Configuration => Plugin.Configuration;
+
+    private static readonly string VersionText =
+        Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "?";
+
+    public ConfigWindow(Plugin plugin) : base(BuildWindowTitle())
     {
-        new ChangelogEntry
-        {
-            Version = "v1.2.0",
-            Date = "2025-10-08",
-            Type = ChangeType.Feature,
-            Changes = new List<string>
-            {
-                "新增多会话支持，可同时管理多个抓包会话",
-                "新增包过滤功能，支持发包/收包/已知Opcode过滤",
-                "新增结构体自动解析，自动识别已定义的包结构",
-                "新增多选功能，支持 Ctrl/Shift 批量选择和删除",
-                "优化UI界面，添加颜色区分和鼠标悬停效果"
-            }
-        },
-        new ChangelogEntry
-        {
-            Version = "v1.1.5",
-            Date = "2025-10-07",
-            Type = ChangeType.Fix,
-            Changes = new List<string>
-            {
-                "修复长时间运行导致的内存泄漏问题",
-                "修复结构体解析时的偏移量计算错误",
-                "优化包捕获性能，减少CPU占用",
-                "修复包列表滚动时的卡顿问题"
-            }
-        },
-        new ChangelogEntry
-        {
-            Version = "v1.1.0",
-            Date = "2025-10-06",
-            Type = ChangeType.Feature,
-            Changes = new List<string>
-            {
-                "新增包体结构体解析功能",
-                "新增十六进制视图和C#数组导出",
-                "新增自动滚动开关",
-                "新增配置持久化保存"
-            }
-        },
-        new ChangelogEntry
-        {
-            Version = "v1.0.0",
-            Date = "2025-10-06",
-            Type = ChangeType.Initial,
-            Changes = new List<string>
-            {
-                "首个正式版本发布",
-                "实现基础网络包捕获功能",
-                "实现包列表展示和详情查看",
-                "支持Opcode名称映射"
-            }
-        }
-    };
-
-    public ConfigWindow(Plugin plugin) : base("About FFXIV NPATool###AboutWindow")
-    {
-        Flags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse | ImGuiWindowFlags.AlwaysAutoResize;
-
-        Size = new Vector2(750, 600);
-        SizeCondition = ImGuiCond.FirstUseEver;
-
-        Configuration = plugin.Configuration;
         Plugin = plugin;
+
+        Size = new Vector2(560, 460);
+        SizeCondition = ImGuiCond.FirstUseEver;
+        SizeConstraints = new WindowSizeConstraints
+        {
+            MinimumSize = new Vector2(380, 300),
+            MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
+        };
+
+        Loc.Changed += OnLanguageChanged;
     }
+
+    private static string BuildWindowTitle() => $"{Loc.T("settings.title")}{WindowId}";
+
+    private void OnLanguageChanged() => WindowName = BuildWindowTitle();
 
     public void Dispose()
     {
-    }
-
-    public override void PreDraw()
-    {
-        // 更新动画时间
-        _animationTime += ImGui.GetIO().DeltaTime;
+        Loc.Changed -= OnLanguageChanged;
     }
 
     public override void Draw()
     {
-        DrawHeader();
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
+        if (!ImGui.BeginTabBar("SettingsTabs"))
+            return;
 
-        DrawTabBar();
-    }
-
-    private void DrawHeader()
-    {
-        var windowWidth = ImGui.GetWindowWidth();
-
-        // 绘制彩色渐变背景
-        var drawList = ImGui.GetWindowDrawList();
-        var headerMin = ImGui.GetCursorScreenPos();
-        var headerMax = new Vector2(headerMin.X + windowWidth - 15, headerMin.Y + 120);
-
-        // 多层渐变效果
-        uint color1 = ImGui.GetColorU32(new Vector4(0.2f, 0.4f, 0.8f, 0.3f));
-        uint color2 = ImGui.GetColorU32(new Vector4(0.6f, 0.3f, 0.9f, 0.3f));
-        uint color3 = ImGui.GetColorU32(new Vector4(0.3f, 0.7f, 0.9f, 0.3f));
-
-        drawList.AddRectFilledMultiColor(headerMin, headerMax, color1, color2, color3, color1);
-
-        ImGui.Dummy(new Vector2(0, 10));
-
-        // 工具标题 - 居中 + 动画
-        var titleText = "FFXIV Network Packet Analysis Tool";
-        var titleSize = ImGui.CalcTextSize(titleText);
-        ImGui.SetCursorPosX((windowWidth - titleSize.X) * 0.5f);
-
-        // 彩虹色动画
-        float hue = (_animationTime * 0.3f) % 1.0f;
-        var titleColor = ColorFromHSV(hue, 0.8f, 1.0f);
-        ImGui.PushStyleColor(ImGuiCol.Text, titleColor);
-        ImGui.PushFont(ImGui.GetIO().Fonts.Fonts[0]);
-        ImGui.Text(titleText);
-        ImGui.PopFont();
-        ImGui.PopStyleColor();
-
-        ImGui.Spacing();
-
-        // 副标题
-        var subtitleText = "FF14 网络包分析工具";
-        var subtitleSize = ImGui.CalcTextSize(subtitleText);
-        ImGui.SetCursorPosX((windowWidth - subtitleSize.X) * 0.5f);
-        ImGui.TextColored(new Vector4(0.7f, 0.7f, 0.7f, 1f), subtitleText);
-
-        ImGui.Spacing();
-
-        // 版本和作者信息 - 居中
-        var versionText = "Version 1.2.0 | By Siren";
-        var versionSize = ImGui.CalcTextSize(versionText);
-        ImGui.SetCursorPosX((windowWidth - versionSize.X) * 0.5f);
-        ImGui.TextColored(new Vector4(0.5f, 0.8f, 1.0f, 1f), versionText);
-
-        ImGui.Spacing();
-
-        // 闪烁的心形符号
-        float pulse = (float)Math.Sin(_animationTime * 3.0f) * 0.3f + 0.7f;
-        var heartText = "Made with ♥ for Dalamud Plugin Developer";
-        var heartSize = ImGui.CalcTextSize(heartText);
-        ImGui.SetCursorPosX((windowWidth - heartSize.X) * 0.5f);
-        ImGui.TextColored(new Vector4(1.0f, 0.4f, 0.4f, pulse), heartText);
-
-        ImGui.Dummy(new Vector2(0, 10));
-    }
-
-    private void DrawTabBar()
-    {
-        if (ImGui.BeginTabBar("AboutTabs", ImGuiTabBarFlags.None))
+        if (ImGui.BeginTabItem($"{Loc.T("settings.tab.general")}###tabGeneral"))
         {
-            if (ImGui.BeginTabItem("更新日志"))
-            {
-                _selectedTab = 0;
-                DrawChangelogTab();
-                ImGui.EndTabItem();
-            }
-
-
-            ImGui.EndTabBar();
-        }
-    }
-
-    private void DrawChangelogTab()
-    {
-        ImGui.BeginChild("ChangelogScroll", new Vector2(0, 450), true);
-
-        foreach (var entry in _changelog)
-        {
-            // 版本标题块
-            DrawChangelogHeader(entry);
-
-            ImGui.Indent(20);
-
-            // 变更列表
-            foreach (var change in entry.Changes)
-            {
-                ImGui.TextWrapped(change);
-                ImGui.Spacing();
-            }
-
-            ImGui.Unindent(20);
-            ImGui.Spacing();
-            ImGui.Separator();
-            ImGui.Spacing();
+            DrawTabBody("general", DrawGeneralTab);
+            ImGui.EndTabItem();
         }
 
+        if (ImGui.BeginTabItem($"{Loc.T("settings.tab.capture")}###tabCapture"))
+        {
+            DrawTabBody("capture", DrawCaptureTab);
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("Opcode###tabOpcode"))
+        {
+            DrawTabBody("opcode", DrawOpcodeTab);
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem($"{Loc.T("settings.tab.help")}###tabHelp"))
+        {
+            DrawTabBody("help", DrawHelpTab);
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem($"{Loc.T("settings.tab.about")}###tabAbout"))
+        {
+            DrawTabBody("about", DrawAboutTab);
+            ImGui.EndTabItem();
+        }
+
+        ImGui.EndTabBar();
+    }
+
+    private static void DrawTabBody(string id, Action draw)
+    {
+        // 每个标签页自己滚动，窗口缩小时内容不会被裁掉。
+        ImGui.BeginChild($"###settingsBody_{id}", new Vector2(0, 0), false);
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+        draw();
         ImGui.EndChild();
     }
 
-    private void DrawChangelogHeader(ChangelogEntry entry)
+    // ---------------------------------------------------------------- 小工具
+
+    private static void Description(string text)
     {
-        Vector4 typeColor = entry.Type switch
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextDisabled(text);
+        ImGui.PopTextWrapPos();
+    }
+
+    private static void Section(string title)
+    {
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
+        ImGui.TextUnformatted(title);
+        ImGui.Separator();
+    }
+
+    private static void Tooltip(string text)
+    {
+        if (string.IsNullOrEmpty(text) || !ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            return;
+
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 28f);
+        ImGui.TextUnformatted(text);
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
+    }
+
+    private static void LinkButton(string id, FontAwesomeIcon icon, string label, string url)
+    {
+        if (ImGuiComponents.IconButtonWithText(icon, $"{label}###{id}"))
+            Util.OpenLink(url);
+        Tooltip(url);
+    }
+
+    private static float InputWidth() =>
+        Math.Min(ImGui.GetFontSize() * 16f, ImGui.GetContentRegionAvail().X * 0.6f);
+
+    // ---------------------------------------------------------------- 常规
+
+    private void DrawGeneralTab()
+    {
+        Section(Loc.T("settings.language"));
+
+        // 标签固定带上 "Language"：就算当前语言看不懂，也能找到这一项。
+        var setting = Configuration.Language;
+        var currentNative = Loc.Languages.FirstOrDefault(l => l.Language == Loc.Current).NativeName ?? "";
+        var preview = setting == UiLanguage.Auto
+            ? Loc.F("lang.auto.current", currentNative)
+            : Loc.Languages.FirstOrDefault(l => l.Language == setting).NativeName ?? "";
+
+        ImGui.SetNextItemWidth(InputWidth());
+        if (ImGui.BeginCombo("Language / 语言 / 言語###languageCombo", preview))
         {
-            ChangeType.Feature => new Vector4(0.4f, 0.8f, 0.4f, 1f),
-            ChangeType.Fix => new Vector4(1.0f, 0.6f, 0.2f, 1f),
-            ChangeType.Breaking => new Vector4(1.0f, 0.3f, 0.3f, 1f),
-            ChangeType.Initial => new Vector4(0.6f, 0.4f, 1.0f, 1f),
-            _ => new Vector4(0.7f, 0.7f, 0.7f, 1f)
-        };
+            MainWindow.DrawLanguageMenuItems(Plugin);
+            ImGui.EndCombo();
+        }
+        Description(Loc.T("settings.language.desc"));
 
-        string typeIcon = entry.Type switch
+        Section(Loc.T("settings.interface"));
+
+        bool compact = Configuration.CompactToolbar;
+        if (ImGui.Checkbox($"{Loc.T("settings.compactToolbar")}###compactToolbar", ref compact))
         {
-            ChangeType.Feature => "新功能",
-            ChangeType.Fix => "修复",
-            ChangeType.Breaking => "破坏性变更",
-            ChangeType.Initial => "初始版本",
-            _ => "更新"
-        };
+            Configuration.CompactToolbar = compact;
+            Configuration.Save();
+        }
+        Description(Loc.T("settings.compactToolbar.desc"));
 
-        ImGui.PushStyleColor(ImGuiCol.Text, typeColor);
-        ImGui.Text($"{entry.Version} - {typeIcon}");
-        ImGui.PopStyleColor();
+        bool autoScroll = Configuration.AutoScroll;
+        if (ImGui.Checkbox($"{Loc.T("status.autoScroll")}###settingsAutoScroll", ref autoScroll))
+        {
+            Configuration.AutoScroll = autoScroll;
+            Configuration.Save();
+        }
+        Description(Loc.T("status.autoScroll.tip"));
 
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
+        if (ImGui.Button($"{Loc.T("settings.resetLayout")}###resetLayout"))
+        {
+            Configuration.ListPanelRatio = 0.5f;
+            Configuration.Save();
+        }
+        Description(Loc.T("settings.resetLayout.desc"));
+    }
+
+    // ---------------------------------------------------------------- 抓包
+
+    private void DrawCaptureTab()
+    {
+        Section(Loc.T("settings.capture"));
+
+        bool capture = Configuration.CaptureEnabled;
+        if (ImGui.Checkbox($"{Loc.T("settings.captureEnabled")}###captureEnabled", ref capture))
+        {
+            Configuration.CaptureEnabled = capture;
+            if (Plugin.MyNetRe != null)
+                Plugin.MyNetRe.CaptureEnabled = capture;
+            Configuration.Save();
+        }
+        Description(Loc.T("settings.captureEnabled.desc"));
+
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
+        int maxPackets = Configuration.MaxPacketsPerSession;
+        ImGui.SetNextItemWidth(InputWidth());
+        if (ImGui.SliderInt($"{Loc.T("settings.maxPackets")}###maxPackets", ref maxPackets, 500, 50000))
+            Configuration.MaxPacketsPerSession = Math.Clamp(maxPackets, 100, 200000);
+        if (ImGui.IsItemDeactivatedAfterEdit())
+            Configuration.Save();
+        Tooltip(Loc.T("settings.maxPackets.tip"));
+        Description(Loc.T("settings.maxPackets.desc"));
+
+        Section(Loc.T("adv.trace.section"));
+
+        bool logStack = Configuration.LogSendPacketNativeCallstack;
+        if (ImGui.Checkbox($"{Loc.T("adv.trace")}###settingsLogNativeStack", ref logStack))
+        {
+            Configuration.LogSendPacketNativeCallstack = logStack;
+            Configuration.Save();
+        }
+        Description(Loc.T("adv.trace.tip"));
+
+        ImGui.BeginDisabled(!logStack);
+        var traceFilter = Configuration.LogSendPacketOpcodeFilter;
+        ImGui.SetNextItemWidth(InputWidth());
+        if (ImGui.InputTextWithHint($"{Loc.T("adv.trace.filterLabel")}###settingsTraceFilter", Loc.T("adv.trace.hint"), ref traceFilter, 32))
+        {
+            Configuration.LogSendPacketOpcodeFilter = traceFilter.Trim();
+            Configuration.Save();
+        }
+        ImGui.EndDisabled();
+        Description(Loc.T("adv.trace.hint.tip"));
+    }
+
+    // ---------------------------------------------------------------- Opcode
+
+    private void DrawOpcodeTab()
+    {
+        Section(Loc.T("settings.opcode.status"));
+
+        var gameVersion = string.IsNullOrWhiteSpace(Configuration.GameVersion) ? "-" : Configuration.GameVersion;
+        ImGui.TextUnformatted(Loc.F("settings.opcode.gameVersion", gameVersion));
+        ImGui.TextUnformatted(Loc.F("settings.opcode.counts",
+            Configuration.UpOpcodes?.Count ?? 0, Configuration.DownOpcodes?.Count ?? 0));
+
+        Section(Loc.T("settings.opcode.source"));
+
+        Description(Loc.T("settings.opcode.source.desc"));
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+        LinkButton("opcodeRepo", FontAwesomeIcon.Globe, "Yarukon/FFXIVNetworkOpcodes", OpcodeRepoUrl);
+
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextColored(WarnColor, Loc.T("settings.opcode.cnOnly"));
+        ImGui.PopTextWrapPos();
+        Description(Loc.T("settings.opcode.cnOnly.desc"));
+    }
+
+    // ---------------------------------------------------------------- 帮助
+
+    private static void ShortcutRow(string keys, string description)
+    {
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.TextUnformatted(keys);
+        ImGui.TableNextColumn();
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextUnformatted(description);
+        ImGui.PopTextWrapPos();
+    }
+
+    private static void DrawHelpTab()
+    {
+        Section(Loc.T("help.shortcuts"));
+
+        if (ImGui.BeginTable("ShortcutTable", 2, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingFixedFit))
+        {
+            ImGui.TableSetupColumn("###shortcutKeys", ImGuiTableColumnFlags.WidthFixed);
+            ImGui.TableSetupColumn("###shortcutDesc", ImGuiTableColumnFlags.WidthStretch);
+
+            ShortcutRow("Ctrl + F", Loc.T("help.key.filter"));
+            ShortcutRow("↑ / ↓", Loc.T("help.key.move"));
+            ShortcutRow(Loc.T("help.key.ctrlClick.keys"), Loc.T("help.key.ctrlClick"));
+            ShortcutRow(Loc.T("help.key.shiftClick.keys"), Loc.T("help.key.shiftClick"));
+            ShortcutRow("Ctrl + A", Loc.T("help.key.selectAll"));
+            ShortcutRow("Ctrl + C", Loc.T("help.key.copy"));
+            ShortcutRow("Delete", Loc.T("help.key.delete"));
+            ShortcutRow(Loc.T("help.key.rightClick.keys"), Loc.T("help.key.rightClick"));
+            ShortcutRow(Loc.T("help.key.header.keys"), Loc.T("help.key.header"));
+            ShortcutRow(Loc.T("help.key.splitter.keys"), Loc.T("help.key.splitter"));
+
+            ImGui.EndTable();
+        }
+        Description(Loc.T("help.shortcuts.note"));
+
+        Section(Loc.T("help.filter"));
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextUnformatted(Loc.T("filter.help"));
+        ImGui.PopTextWrapPos();
+
+        Section(Loc.T("help.command"));
+        ImGui.TextUnformatted("/FFNPAT");
         ImGui.SameLine();
-        ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1f), $"({entry.Date})");
+        ImGui.TextDisabled(Loc.T("command.help"));
     }
 
-    private void DrawAuthorTab()
+    // ---------------------------------------------------------------- 关于
+
+    private static void DrawAboutTab()
     {
-        ImGui.BeginChild("AuthorScroll", new Vector2(0, 450), true);
+        ImGui.TextUnformatted("FFXIV Network Packet Analysis Tool");
+        ImGui.SameLine();
+        ImGui.TextDisabled($"v{VersionText}");
 
-        var windowWidth = ImGui.GetContentRegionAvail().X;
+        Description(Loc.T("about.description"));
 
-        ImGui.Dummy(new Vector2(0, 20));
+        Section(Loc.T("about.authors"));
+        ImGui.TextUnformatted("Siren");
+        ImGui.TextUnformatted("Yarukon");
+        ImGui.SameLine();
+        ImGui.TextDisabled(Loc.T("about.yarukon"));
 
-        // 作者头像框（使用ASCII艺术）
-        var avatarLines = new[]
-        {
-            "    ╔════════════════════╗",
-            "    ║                    ║",
-            "    ║    👨‍💻  SirenPVP   ║",
-            "    ║                    ║",
-            "    ╚════════════════════╝"
-        };
-
-        foreach (var line in avatarLines)
-        {
-            var lineSize = ImGui.CalcTextSize(line);
-            ImGui.SetCursorPosX((windowWidth - lineSize.X) * 0.5f);
-            ImGui.TextColored(new Vector4(0.6f, 0.8f, 1.0f, 1f), line);
-        }
-
-        ImGui.Spacing();
-        ImGui.Spacing();
-
-        // 开发者信息
-        CenteredText("🎮 最终幻想14 玩家", new Vector4(0.8f, 0.8f, 0.8f, 1f));
-        CenteredText("💻 网络协议分析爱好者", new Vector4(0.8f, 0.8f, 0.8f, 1f));
-        CenteredText("🛠️ 工具开发者", new Vector4(0.8f, 0.8f, 0.8f, 1f));
-
-        ImGui.Spacing();
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-        ImGui.Spacing();
-
-        // 联系方式
-        CenteredText("📫 联系方式", new Vector4(0.4f, 0.8f, 1.0f, 1f));
-        ImGui.Spacing();
-
-        DrawLinkButton("🔗 GitHub", "https://github.com/SirenPVP", windowWidth);
-        DrawLinkButton("💬 Discord", "SirenPVP#0000", windowWidth);
-        DrawLinkButton("📧 Email", "contact@sirenpvp.com", windowWidth);
-
-        ImGui.Spacing();
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-        ImGui.Spacing();
-
-        // 特别感谢
-        CenteredText("🙏 特别感谢", new Vector4(1.0f, 0.8f, 0.4f, 1f));
-        ImGui.Spacing();
-
-        ImGui.TextWrapped("• FFXIV 社区的所有贡献者");
-        ImGui.TextWrapped("• Dalamud 框架开发团队");
-        ImGui.TextWrapped("• 所有测试和反馈的玩家");
-        ImGui.TextWrapped("• ImGui 图形界面库");
-
-        ImGui.Spacing();
-        ImGui.Spacing();
-
-        // 闪烁的感谢语
-        float alpha = (float)Math.Sin(_animationTime * 2.0f) * 0.3f + 0.7f;
-        CenteredText("感谢您使用此工具！", new Vector4(1.0f, 0.7f, 0.7f, alpha));
-
-        ImGui.Dummy(new Vector2(0, 20));
-
-        ImGui.EndChild();
+        Section(Loc.T("about.links"));
+        LinkButton("repo", FontAwesomeIcon.Globe, "GitHub", RepoUrl);
+        ImGui.SameLine();
+        LinkButton("yarukon", FontAwesomeIcon.Globe, "Yarukon", YarukonUrl);
+        ImGui.SameLine();
+        LinkButton("discord", FontAwesomeIcon.Globe, "Discord", DiscordUrl);
     }
-
-    private void DrawFeaturesTab()
-    {
-        ImGui.BeginChild("FeaturesScroll", new Vector2(0, 450), true);
-
-        DrawFeatureSection("📡 网络包捕获", new[]
-        {
-            "实时捕获游戏网络封包",
-            "自动识别 Opcode 名称",
-            "支持发包和收包双向捕获",
-            "高性能异步处理，不影响游戏性能"
-        });
-
-        DrawFeatureSection("📊 数据分析", new[]
-        {
-            "十六进制数据查看",
-            "C# 结构体自动解析",
-            "字段值实时显示",
-            "支持导出为 C# byte[] 数组"
-        });
-
-        DrawFeatureSection("🎯 会话管理", new[]
-        {
-            "多会话并行支持",
-            "会话独立管理",
-            "快速切换和关闭",
-            "自动限制缓存大小"
-        });
-
-        DrawFeatureSection("🔍 过滤搜索", new[]
-        {
-            "Opcode 名称搜索",
-            "发包/收包类型过滤",
-            "仅显示已知 Opcode",
-            "多条件组合过滤"
-        });
-
-        DrawFeatureSection("✨ 界面功能", new[]
-        {
-            "Ctrl/Shift 多选支持",
-            "拖拽调整面板大小",
-            "自动滚动到最新包",
-            "颜色区分包类型",
-            "右键快捷菜单"
-        });
-
-        ImGui.EndChild();
-    }
-
-    private void DrawFeatureSection(string title, string[] features)
-    {
-        ImGui.TextColored(new Vector4(0.4f, 0.8f, 1.0f, 1f), title);
-        ImGui.Spacing();
-
-        ImGui.Indent(15);
-        foreach (var feature in features)
-        {
-            ImGui.BulletText(feature);
-        }
-        ImGui.Unindent(15);
-
-        ImGui.Spacing();
-        ImGui.Spacing();
-    }
-
-    private void CenteredText(string text, Vector4 color)
-    {
-        var windowWidth = ImGui.GetContentRegionAvail().X;
-        var textSize = ImGui.CalcTextSize(text);
-        ImGui.SetCursorPosX((windowWidth - textSize.X) * 0.5f);
-        ImGui.TextColored(color, text);
-    }
-
-    private void DrawLinkButton(string label, string value, float windowWidth)
-    {
-        var buttonWidth = 300f;
-        ImGui.SetCursorPosX((windowWidth - buttonWidth) * 0.5f);
-
-        if (ImGui.Button($"{label}: {value}", new Vector2(buttonWidth, 25)))
-        {
-            ImGui.SetClipboardText(value);
-            Plugin.Log.Info($"已复制到剪贴板: {value}");
-        }
-
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.SetTooltip("点击复制到剪贴板");
-        }
-    }
-
-    private Vector4 ColorFromHSV(float h, float s, float v)
-    {
-        float r = 0, g = 0, b = 0;
-
-        if (s == 0.0f)
-        {
-            r = g = b = v;
-        }
-        else
-        {
-            h = h * 6.0f;
-            int i = (int)h;
-            float f = h - i;
-            float p = v * (1.0f - s);
-            float q = v * (1.0f - s * f);
-            float t = v * (1.0f - s * (1.0f - f));
-
-            switch (i)
-            {
-                case 0: r = v; g = t; b = p; break;
-                case 1: r = q; g = v; b = p; break;
-                case 2: r = p; g = v; b = t; break;
-                case 3: r = p; g = q; b = v; break;
-                case 4: r = t; g = p; b = v; break;
-                default: r = v; g = p; b = q; break;
-            }
-        }
-
-        return new Vector4(r, g, b, 1.0f);
-    }
-}
-
-// 更新日志条目
-public class ChangelogEntry
-{
-    public string Version { get; set; } = "";
-    public string Date { get; set; } = "";
-    public ChangeType Type { get; set; }
-    public List<string> Changes { get; set; } = new List<string>();
-}
-
-public enum ChangeType
-{
-    Feature,    // 新功能
-    Fix,        // 修复
-    Breaking,   // 破坏性变更
-    Initial,    // 初始版本
-    Other       // 其他
 }
