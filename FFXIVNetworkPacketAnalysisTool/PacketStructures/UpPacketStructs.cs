@@ -200,12 +200,57 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     }
 
     /// <summary>
-    /// Ping 请求
+    /// Ping 请求 (Opcode: 0xA5)
+    /// 
+    /// Packet Payload Offset: 0x20
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 0x18)]
+    [StructLayout(LayoutKind.Explicit, Size = 0x1C)]
     public struct UP_PingReq
     {
-        [FieldOffset(0x0)] public uint time_ms;
+        /// <summary>
+        /// 客户端单调时钟，单位 ms。
+        /// 服务端 Ping 响应会原样回显该值，用于 RTT 测量。
+        /// </summary>
+        [FieldOffset(0x00)]
+        public uint TimeMs;
+
+        /// <summary>
+        /// 客户端当前记录的网络延迟，单位 ms。
+        /// 抓包观察值：72 / 92 / 72。
+        /// 很可能是上一轮 Ping 得出的 RTT。
+        /// </summary>
+        [FieldOffset(0x04)]
+        public uint PingMs;
+
+        /// <summary>
+        /// 未知字段，目前抓包中为 0。
+        /// </summary>
+        [FieldOffset(0x08)]
+        public uint Unknown08;
+
+        /// <summary>
+        /// 玩家位置 X。
+        /// </summary>
+        [FieldOffset(0x0C)]
+        public float X;
+
+        /// <summary>
+        /// 玩家位置 Y。
+        /// </summary>
+        [FieldOffset(0x10)]
+        public float Y;
+
+        /// <summary>
+        /// 玩家位置 Z。
+        /// </summary>
+        [FieldOffset(0x14)]
+        public float Z;
+
+        /// <summary>
+        /// 玩家朝向 / Rotation。
+        /// </summary>
+        [FieldOffset(0x18)]
+        public float Rotation;
     }
 
     /// <summary>

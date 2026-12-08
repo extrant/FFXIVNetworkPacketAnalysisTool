@@ -9,9 +9,11 @@ using Lumina.Excel;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Text.Json;
 using System.Threading;
 using FFXIVNetworkPacketAnalysisTool.Utils;
 using FFXIVNetworkPacketAnalysisTool.PacketStructures;
@@ -81,9 +83,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         // 选中的包 - 支持多选
         private PacketInfo? _selectedPacket = null;
-        private int _selectedIndex = -1;
-        private HashSet<int> _selectedIndices = new HashSet<int>(); // 多选支持
-        private int _lastClickedIndex = -1; // Shift多选的起点
+        private readonly HashSet<PacketInfo> _selectedPackets = new();
+        private PacketInfo? _lastClickedPacket = null; // Shift 多选的起点
 
         // UI 布局
         private float _leftPanelWidth = 600f;
@@ -190,9 +191,13 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 // 限制缓存大小
                 if (_currentSession.Packets.Count > MaxPacketsInSession)
                 {
+                    var removedPacket = _currentSession.Packets[0];
                     _currentSession.Packets.RemoveAt(0);
-                    if (_selectedIndex >= 0)
-                        _selectedIndex--;
+                    _selectedPackets.Remove(removedPacket);
+                    if (_selectedPacket == removedPacket)
+                        _selectedPacket = _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
+                    if (_lastClickedPacket == removedPacket)
+                        _lastClickedPacket = null;
                 }
             }
         }
@@ -238,9 +243,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                             {
                                 _currentSession = session;
                                 _selectedPacket = null;
-                                _selectedIndex = -1;
-                                _selectedIndices.Clear();
-                                _lastClickedIndex = -1;
+                                _selectedPackets.Clear();
+                                _lastClickedPacket = null;
                             }
 
                             ImGui.EndTabItem();
@@ -256,9 +260,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                             {
                                 _currentSession = session;
                                 _selectedPacket = null;
-                                _selectedIndex = -1;
-                                _selectedIndices.Clear();
-                                _lastClickedIndex = -1;
+                                _selectedPackets.Clear();
+                                _lastClickedPacket = null;
                             }
 
                             ImGui.EndTabItem();
@@ -277,9 +280,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                                 int nextIndex = i > 0 ? i - 1 : 1;
                                 _currentSession = _sessions[nextIndex];
                                 _selectedPacket = null;
-                                _selectedIndex = -1;
-                                _selectedIndices.Clear();
-                                _lastClickedIndex = -1;
+                                _selectedPackets.Clear();
+                                _lastClickedPacket = null;
                             }
 
                             // 清理并删除会话
@@ -312,9 +314,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             {
                 _currentSession.Packets.Clear();
                 _selectedPacket = null;
-                _selectedIndex = -1;
-                _selectedIndices.Clear();
-                _lastClickedIndex = -1;
+                _selectedPackets.Clear();
+                _lastClickedPacket = null;
             }
 
             ImGui.SameLine();
@@ -335,9 +336,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 _pendingSessionSwitch = newSession.SessionId;
 
                 _selectedPacket = null;
-                _selectedIndex = -1;
-                _selectedIndices.Clear();
-                _lastClickedIndex = -1;
+                _selectedPackets.Clear();
+                _lastClickedPacket = null;
             }
 
             ImGui.SameLine();
@@ -346,6 +346,18 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             if (ImGui.Button("删除选中"))
             {
                 DeleteSelectedPackets();
+            }
+
+            ImGui.SameLine();
+
+            if (ImGui.Button("复制选中完整包 (JSON)"))
+            {
+                CopySelectedPacketsAsJson();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("按时间顺序复制完整包：时间、方向、Opcode、名称、包体大小和原始内容");
             }
 
             ImGui.SameLine();
@@ -374,10 +386,10 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             ImGui.SameLine();
             ImGui.Text($"| 总计: {_currentSession.Packets.Count} 包");
-            if (_selectedIndices.Count > 0)
+            if (_selectedPackets.Count > 0)
             {
                 ImGui.SameLine();
-                ImGui.TextColored(new Vector4(1f, 0.5f, 0.2f, 1f), $"| 已选: {_selectedIndices.Count}");
+                ImGui.TextColored(new Vector4(1f, 0.5f, 0.2f, 1f), $"| 已选: {_selectedPackets.Count}");
             }
 
             // 过滤器
@@ -417,33 +429,49 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
         private void DeleteSelectedPackets()
         {
-            if (_selectedIndices.Count == 0)
+            if (_selectedPackets.Count == 0)
                 return;
 
-            // 获取过滤后的包列表
-            var filteredPackets = GetFilteredPackets();
-
-            // 收集要删除的包
-            var packetsToDelete = new List<PacketInfo>();
-            foreach (var index in _selectedIndices.OrderBy(x => x))
-            {
-                if (index >= 0 && index < filteredPackets.Count)
-                {
-                    packetsToDelete.Add(filteredPackets[index]);
-                }
-            }
-
             // 从当前会话中删除
-            foreach (var packet in packetsToDelete)
+            foreach (var packet in _selectedPackets)
             {
                 _currentSession.Packets.Remove(packet);
             }
 
             // 清空选择
             _selectedPacket = null;
-            _selectedIndex = -1;
-            _selectedIndices.Clear();
-            _lastClickedIndex = -1;
+            _selectedPackets.Clear();
+            _lastClickedPacket = null;
+        }
+
+        private void CopySelectedPacketsAsJson()
+        {
+            if (_selectedPackets.Count == 0)
+                return;
+
+            var packets = _selectedPackets
+                .OrderBy(packet => packet.Timestamp)
+                .Select(packet =>
+                {
+                    var entry = new Dictionary<string, object>
+                    {
+                        ["timestamp"] = packet.Timestamp.ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                        ["direction"] = packet.Direction == PacketDirection.Send ? "send" : "receive",
+                        ["opcode"] = $"0x{packet.Opcode:X4}"
+                    };
+
+                    if (!string.IsNullOrWhiteSpace(packet.OpcodeName) && packet.OpcodeName != "Unknown")
+                        entry["name"] = packet.OpcodeName;
+
+                    entry["size"] = packet.PacketLength;
+                    // 保留捕获到的完整原始包内容（十六进制，无分隔符）。
+                    entry["data"] = Convert.ToHexString(packet.RawData ?? Array.Empty<byte>());
+
+                    return entry;
+                });
+
+            var json = JsonSerializer.Serialize(packets, new JsonSerializerOptions { WriteIndented = true });
+            ImGui.SetClipboardText(json);
         }
 
         private void DrawSplitView()
@@ -502,6 +530,15 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         private void DrawPacketList()
         {
             ImGui.Text("包列表 (时间轴)");
+            ImGui.SameLine();
+            if (ImGui.Button($"复制选中完整包 JSON ({_selectedPackets.Count})"))
+            {
+                CopySelectedPacketsAsJson();
+            }
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("复制完整包：时间、方向、Opcode、名称、包体大小和原始内容");
+            }
             ImGui.Separator();
 
             // 表头
@@ -526,7 +563,7 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     ImGui.TableNextColumn();
 
                     // 可选择的行 - 支持多选
-                    bool isSelected = _selectedIndices.Contains(i);
+                    bool isSelected = _selectedPackets.Contains(packet);
                     var rowColor = packet.Direction == PacketDirection.Send
                         ? new Vector4(0.2f, 0.3f, 0.5f, 0.3f)  // 发包：蓝色
                         : new Vector4(0.3f, 0.5f, 0.2f, 0.3f); // 收包：绿色
@@ -552,40 +589,52 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                     {
                         var io = ImGui.GetIO();
 
-                        if (io.KeyShift && _lastClickedIndex >= 0)
+                        int anchorIndex = _lastClickedPacket == null ? -1 : filteredPackets.IndexOf(_lastClickedPacket);
+                        if (io.KeyShift && anchorIndex >= 0)
                         {
                             // Shift多选：选择范围
-                            int start = Math.Min(_lastClickedIndex, i);
-                            int end = Math.Max(_lastClickedIndex, i);
+                            int start = Math.Min(anchorIndex, i);
+                            int end = Math.Max(anchorIndex, i);
+
+                            if (!io.KeyCtrl)
+                                _selectedPackets.Clear();
 
                             for (int j = start; j <= end; j++)
                             {
-                                _selectedIndices.Add(j);
+                                _selectedPackets.Add(filteredPackets[j]);
                             }
                         }
                         else if (io.KeyCtrl)
                         {
                             // Ctrl多选：切换选择状态
-                            if (_selectedIndices.Contains(i))
-                                _selectedIndices.Remove(i);
+                            if (_selectedPackets.Contains(packet))
+                                _selectedPackets.Remove(packet);
                             else
-                                _selectedIndices.Add(i);
+                                _selectedPackets.Add(packet);
                         }
                         else
                         {
                             // 单选：清空其他选择
-                            _selectedIndices.Clear();
-                            _selectedIndices.Add(i);
+                            _selectedPackets.Clear();
+                            _selectedPackets.Add(packet);
                         }
 
-                        _lastClickedIndex = i;
-                        _selectedPacket = packet;
-                        _selectedIndex = i;
+                        _lastClickedPacket = packet;
+                        _selectedPacket = _selectedPackets.Contains(packet)
+                            ? packet
+                            : _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
                     }
 
-                    // 右键菜单：删除单个包
+                    // 右键未选中的包时，先把它设为唯一选中项。
                     if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
                     {
+                        if (!_selectedPackets.Contains(packet))
+                        {
+                            _selectedPackets.Clear();
+                            _selectedPackets.Add(packet);
+                            _selectedPacket = packet;
+                            _lastClickedPacket = packet;
+                        }
                         ImGui.OpenPopup($"PacketContextMenu{i}");
                     }
 
@@ -596,15 +645,21 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                             OpenResendWindow(packet);
                         }
 
+                        if (ImGui.MenuItem($"复制选中完整包为 JSON ({_selectedPackets.Count})"))
+                        {
+                            CopySelectedPacketsAsJson();
+                        }
+
                         if (ImGui.MenuItem("删除此包"))
                         {
                             _currentSession.Packets.Remove(packet);
-                            _selectedIndices.Remove(i);
+                            _selectedPackets.Remove(packet);
                             if (_selectedPacket == packet)
                             {
-                                _selectedPacket = null;
-                                _selectedIndex = -1;
+                                _selectedPacket = _selectedPackets.OrderByDescending(p => p.Timestamp).FirstOrDefault();
                             }
+                            if (_lastClickedPacket == packet)
+                                _lastClickedPacket = null;
                         }
 
                         ImGui.EndPopup();
@@ -636,6 +691,12 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 if (Plugin.Configuration.AutoScroll && filteredPackets.Count > 0)
                 {
                     ImGui.SetScrollHereY(1.0f);
+                }
+
+                if (_selectedPackets.Count > 0 && ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) &&
+                    ImGui.GetIO().KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.C) && !ImGui.IsAnyItemActive())
+                {
+                    CopySelectedPacketsAsJson();
                 }
 
                 ImGui.EndTable();

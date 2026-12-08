@@ -10,6 +10,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Content Include="FFXIVNetworkPacketAnalysisTool.json" />
+    <!-- LatencyProbe is a separate plugin project. Do not compile its sources here. -->
+    <Compile Remove="LatencyProbe\**" />
+    <EmbeddedResource Remove="LatencyProbe\**" />
+    <None Remove="LatencyProbe\**" />
   </ItemGroup>
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">
   </Target>

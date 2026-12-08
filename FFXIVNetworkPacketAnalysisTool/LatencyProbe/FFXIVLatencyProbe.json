@@ -1,0 +1,13 @@
+{
+  "Author": "Siren",
+  "Name": "FFXIV Latency Probe",
+  "Punchline": "Measure game latency from PingReq/PingRsp",
+  "Description": "Uses read-only packet observation and a minimal test sender.",
+  "InternalName": "FFXIVLatencyProbe",
+  "AssemblyVersion": "0.1.0.0",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "TestingDalamudApiLevel": 15,
+  "IsHide": "False",
+  "IsTestingExclusive": "False"
+}

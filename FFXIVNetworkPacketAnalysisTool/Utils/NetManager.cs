@@ -204,8 +204,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Utils
                     return;
                 }
 
-                // 限制复制的数据大小，减少内存分配
-                int captureLength = Math.Min(length, 2048); // 降低到2KB以提高性能
+                // 保留完整包内容，供时间轴多选复制和后续分析使用。
+                int captureLength = Math.Max(0, length);
 
                 var packetInfo = new PacketInfo
                 {

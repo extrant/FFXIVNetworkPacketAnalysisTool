@@ -6,6 +6,38 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     // 结构体名称必须与 OpcodeName 完全匹配（例如 DOWN_NpcSpawn, DOWN_ActorControl 等）
 
     /// <summary>
+    /// Ping 响应
+    /// Opcode: 0x024D
+    ///
+    /// 注意：这里只定义目前能够确认属于 Ping 响应本身的固定前缀。
+    /// 后续数据不要直接视为 PingRsp 的固定成员。
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 0x10, Pack = 1)]
+    public struct DOWN_PingRsp
+    {
+        /// <summary>
+        /// PingReq.time_ms 的回显值。
+        /// 用来将请求和响应进行关联。
+        /// </summary>
+        [FieldOffset(0x00)]
+        public uint time_ms;
+
+        /// <summary>
+        /// 服务端返回的 deltaMs。
+        /// 当前观察值固定为 333ms (0x14D)。
+        /// 用于延迟补偿计算，并非实际 RTT。
+        /// </summary>
+        [FieldOffset(0x04)]
+        public uint delta_ms;
+
+        /// <summary>
+        /// 当前样本均为 0。
+        /// 暂时保留。
+        /// </summary>
+        [FieldOffset(0x08)]
+        public ulong reserved_08;
+    }
+    /// <summary>
     /// NPC 生成包结构体
     /// 此结构体定义了 DOWN_NpcSpawn 包的数据布局
     /// </summary>

@@ -17,27 +17,34 @@ public static class LocalOpcode
     private static readonly CompSig DiveStartOpcodeBaseSig =
         new("C7 44 24 ?? ?? ?? ?? ?? 48 C7 44 24 ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? B0");
 
-    public static void SetLocalUpOpcode(Dictionary<int, string> opcodes)
+    /// <summary>
+    /// Adds locally discovered mappings to the direction-specific opcode tables.
+    /// </summary>
+    public static void SetLocalOpcodes(Dictionary<int, string> upOpcodes, Dictionary<int, string> downOpcodes)
     {
-        opcodes.TryAdd(985, "UP_SendPlaceCardPack");
+        upOpcodes.TryAdd(985, "UP_SendPlaceCardPack");
+        downOpcodes.TryAdd(0x024D, "DOWN_PingRsp");
+
         var type = typeof(LocalOpcode);
         foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
         {
             if (field.FieldType != typeof(CompSig)) continue;
-            var value = field.GetValue(null);
-            if (value is CompSig sig)
+
+            var attr = field.GetCustomAttribute<OpcodeAttribute>();
+            if (attr == null) continue;
+
+            if (field.GetValue(null) is not CompSig sig) continue;
+
+            var sanSig = SanSig(sig, attr.Offset);
+            if (sanSig == 0) continue;
+
+            var target = attr.Name.StartsWith("DOWN_", StringComparison.Ordinal)
+                ? downOpcodes
+                : upOpcodes;
+            if (!target.ContainsKey(sanSig))
             {
-                var attr = field.GetCustomAttribute<OpcodeAttribute>();
-                if (attr != null)
-                {
-                    var sanSig = SanSig(sig,attr.Offset);
-                    if (sanSig ==0)continue;
-                    if (!opcodes.TryGetValue(sanSig, out var opcode))
-                    {
-                        Log.Debug($"添加不到，尝试添加{sanSig},{attr.Name}");
-                        opcodes.TryAdd(sanSig,attr.Name);
-                    }
-                }
+                Log.Debug($"添加本地Opcode: {sanSig}, {attr.Name}");
+                target.TryAdd(sanSig, attr.Name);
             }
         }
     }
