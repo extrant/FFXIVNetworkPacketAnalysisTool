@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Dalamud.CN.NET.Sdk/15.0.0">
   <PropertyGroup>
     <Version>0.1.3.0</Version>
@@ -9,11 +9,28 @@
     <TargetFramework>net10.0-windows7.0</TargetFramework>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="Reloaded.Hooks.Definitions">
+      <HintPath>$(DalamudLibPath)Reloaded.Hooks.Definitions.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Reloaded.Memory">
+      <HintPath>$(DalamudLibPath)Reloaded.Memory.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="goatcorp.Reloaded.Hooks">
+      <HintPath>$(DalamudLibPath)goatcorp.Reloaded.Hooks.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
     <Content Include="FFXIVNetworkPacketAnalysisTool.json" />
     <!-- LatencyProbe is a separate plugin project. Do not compile its sources here. -->
     <Compile Remove="LatencyProbe\**" />
     <EmbeddedResource Remove="LatencyProbe\**" />
     <None Remove="LatencyProbe\**" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\opcodekeytable.bin" />
   </ItemGroup>
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">
   </Target>

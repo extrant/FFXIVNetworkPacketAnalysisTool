@@ -60,9 +60,160 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
         [FieldOffset(0x204)] public float PosY;
         [FieldOffset(0x208)] public float PosZ;
 
-
-
         [FieldOffset(0x242)] public fixed byte NameBytes[32];
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 176)]
+    public unsafe struct PartyMemberPortrait
+    {
+        [FieldOffset(0x00)] public ulong EncryptedAccountId;
+        [FieldOffset(0x08)] public ulong ContentId;
+
+        [FieldOffset(0x10)] public byte GearVisFlags;
+        [FieldOffset(0x11)] public byte ClassJob;
+
+        [FieldOffset(0x14)] public fixed byte BannerData[52];
+
+        [FieldOffset(0x48)] public fixed uint ItemIds[12];
+
+        [FieldOffset(0x78)] public fixed ushort Glasses[2];
+
+        [FieldOffset(0x7C)] public fixed byte Customize[26];
+
+        [FieldOffset(0x96)] public fixed byte Stain0[12];
+        [FieldOffset(0xA2)] public fixed byte Stain1[12];
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    public struct DOWN_CFDutyInfo
+    {
+        [FieldOffset(0x00)]
+        public uint QueueState;
+
+        // ContentFinderCondition index，日随为0，可能用于多重匹配时分别更新
+        [FieldOffset(0x04)]
+        public ushort CFCId;
+
+        // 我目前的推断：这个是匹配组
+        // Bit0 - 似乎除了PvE日随之外都为1
+        // Bit1 - PvP日随在设Bit0时会同时设这个Bit，多码方程战匹配为02 00，不设Bit0
+        // Bit2/8 - 似乎可以秒匹配时会设这些位（幻卡对局室/竞标赛对局室/解限）
+        // 存疑，在解限时为 05 01，正常排副本时为 01 00，排 PVP 时为 03 00，排日随时为全 00 00，金碟匹配是04 00，像是什么Flag
+        [FieldOffset(0x06)]
+        public ushort UnknownFlags;
+
+        // 排日随的时候显示当前职能排在第几位，非日随为0
+        [FieldOffset(0x08)]
+        public byte ClassJobQueue;
+
+        // 平均等待时间，若首次为0则显示等待情报，若二次回包还是0则为30分钟或更长(若超过30分钟也会是这个提示，最大为255分钟)
+        [FieldOffset(0x09)]
+        public byte AvgWaitTime;
+
+        // 2 bytes unknown skipped
+
+        [FieldOffset(0x0C)]
+        public byte QueuedTanks;
+
+        [FieldOffset(0x0D)]
+        public byte TotalNeededTanks;
+
+        [FieldOffset(0x0E)]
+        public byte QueuedHealers;
+
+        [FieldOffset(0x0F)]
+        public byte TotalNeededHealers;
+
+        [FieldOffset(0x10)]
+        public byte QueuedDPS;
+
+        [FieldOffset(0x11)]
+        public byte TotalNeededDPS;
+
+        [FieldOffset(0x12)]
+        public byte QueuedPlayers;
+
+        [FieldOffset(0x13)]
+        public byte TotalNeededPlayers;
+
+        // 剩下4bytes可能是pad（这goofy ahh game就喜欢塞pad）
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 184)]
+    public unsafe struct DOWN_PartyMemberPortrait1
+    {
+        [FieldOffset(0x00)] public byte PartySlot;
+        [FieldOffset(0x08)] public PartyMemberPortrait Portrait;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 176 * 4)]
+    public unsafe struct DOWN_PartyMemberPortraits4
+    {
+        public PartyMemberPortrait Portrait0;
+        public PartyMemberPortrait Portrait1;
+        public PartyMemberPortrait Portrait2;
+        public PartyMemberPortrait Portrait3;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 176 * 8)]
+    public unsafe struct DOWN_PartyMemberPortraits8
+    {
+        public PartyMemberPortrait Portrait0;
+        public PartyMemberPortrait Portrait1;
+        public PartyMemberPortrait Portrait2;
+        public PartyMemberPortrait Portrait3;
+        public PartyMemberPortrait Portrait4;
+        public PartyMemberPortrait Portrait5;
+        public PartyMemberPortrait Portrait6;
+        public PartyMemberPortrait Portrait7;
+    }
+
+    /// <summary>
+    /// 服务器Ping回复
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 0x20)]
+    public struct DOWN_PingSyncReply
+    {
+        [FieldOffset(0x00)] public uint client_system_uptime_ms;
+        [FieldOffset(0x04)] public uint server_predict_ms;
+        [FieldOffset(0x08)] public ulong server_qpc_tx;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 0x150)]
+    public unsafe struct DOWN_ExamineCharacterFCInfo
+    {
+        [FieldOffset(0x00)]
+        public ulong ContentID;
+
+        [FieldOffset(0x20)]
+        public uint ActorID; // This will not be filled when querying with ContentID
+
+        [FieldOffset(0x24)]
+        public uint FCCreateTime; // time_t 32
+
+        [FieldOffset(0x2C)]
+        public ushort FCTotalMembers;
+
+        [FieldOffset(0x2E)]
+        public ushort FCOnlineMembers;
+
+        [FieldOffset(0x38)]
+        public byte FCLevel;
+
+        [FieldOffset(0x3A)]
+        public fixed byte FCName[0x16];
+
+        [FieldOffset(0x50)]
+        public fixed byte FCShortName[0x07];
+
+        [FieldOffset(0x57)]
+        public fixed byte FCOwnerName[0x20];
+
+        [FieldOffset(0x77)]
+        public fixed byte FCComments[0xC1];
+
+        [FieldOffset(0x138)]
+        public fixed byte FCHousingName[0x18];
     }
 
     /// <summary>
@@ -248,32 +399,15 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
         [FieldOffset(0x08)] public uint Arg1;
         [FieldOffset(0x0C)] public uint Arg2;
         [FieldOffset(0x10)] public uint Arg3;
-
-        /// <summary>
-        /// 获取控制类型枚举
-        /// </summary>
-        public ActorControlId ControlId => (ActorControlId)Id;
-
-        /// <summary>
-        /// 获取控制类型名称（用于UI显示）
-        /// </summary>
-        public string ControlIdName
-        {
-            get
-            {
-                if (System.Enum.IsDefined(typeof(ActorControlId), Id))
-                    return ((ActorControlId)Id).ToString();
-                return $"Unknown(0x{Id:X4})";
-            }
-        }
+        [FieldOffset(0x14)] public uint Arg4;
 
         /// <summary>
         /// 包修正：根据控制类型调整参数值
-        /// 用于修正相对ID为绝对ID（例如 SetLockOn 时 Arg0 需要加上基准值）
+        /// 用于修正相对ID为绝对ID（例如 TargetIcon 时 Arg0 需要加上基准值）
         /// </summary>
         public void ApplyPacketFix(uint baseValue)
         {
-            if (ControlId == ActorControlId.SetLockOn)
+            if (Id == ActorControlId.TargetIcon)
             {
                 Arg0 += baseValue;
             }
@@ -283,34 +417,19 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     /// <summary>
     /// Actor自身控制包结构体
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 0x20)]
+    [StructLayout(LayoutKind.Explicit, Size = 0x28)]
     public struct DOWN_ActorControlSelf
     {
-        [FieldOffset(0x00)] public ushort Id; // ActorControlId 枚举值
+        [FieldOffset(0x00)] public ActorControlId Id; // ActorControlId 枚举值
         [FieldOffset(0x04)] public uint Arg0;
         [FieldOffset(0x08)] public uint Arg1;
         [FieldOffset(0x0C)] public uint Arg2;
         [FieldOffset(0x10)] public uint Arg3;
         [FieldOffset(0x14)] public uint Arg4;
         [FieldOffset(0x18)] public uint Arg5;
-
-        /// <summary>
-        /// 获取控制类型枚举
-        /// </summary>
-        public ActorControlId ControlId => (ActorControlId)Id;
-
-        /// <summary>
-        /// 获取控制类型名称（用于UI显示）
-        /// </summary>
-        public string ControlIdName
-        {
-            get
-            {
-                if (System.Enum.IsDefined(typeof(ActorControlId), Id))
-                    return ((ActorControlId)Id).ToString();
-                return $"Unknown(0x{Id:X4})";
-            }
-        }
+        [FieldOffset(0x1C)] public uint Arg6;
+        [FieldOffset(0x20)] public uint Arg7;
+        [FieldOffset(0x24)] public uint Arg8;
     }
 
     /// <summary>
@@ -319,30 +438,12 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     [StructLayout(LayoutKind.Explicit, Size = 0x20)]
     public struct DOWN_ActorControlTarget
     {
-        [FieldOffset(0x00)] public ushort Id; // ActorControlId 枚举值
+        [FieldOffset(0x00)] public ActorControlId Id; // ActorControlId 枚举值
         [FieldOffset(0x04)] public uint Arg0;
         [FieldOffset(0x08)] public uint Arg1;
         [FieldOffset(0x0C)] public uint Arg2;
         [FieldOffset(0x10)] public uint Arg3;
         [FieldOffset(0x18)] public ulong TargetId;
-
-        /// <summary>
-        /// 获取控制类型枚举
-        /// </summary>
-        public ActorControlId ControlId => (ActorControlId)Id;
-
-        /// <summary>
-        /// 获取控制类型名称（用于UI显示）
-        /// </summary>
-        public string ControlIdName
-        {
-            get
-            {
-                if (System.Enum.IsDefined(typeof(ActorControlId), Id))
-                    return ((ActorControlId)Id).ToString();
-                return $"Unknown(0x{Id:X4})";
-            }
-        }
     }
 
     /// <summary>
