@@ -121,8 +121,11 @@ namespace FFXIVNetworkPacketAnalysisTool.Utils
             var textSize = Plugin.SigScanner.TextSectionSize;
             var decoderAddress = ZoneBundleDecoder.ResolveTarget(
                 textBase, textSize);
-            var chatAddresses = ChannelPacketCapture.Resolve(textBase, textSize, PacketChannel.Chat);
-            var lobbyAddresses = ChannelPacketCapture.Resolve(textBase, textSize, PacketChannel.Lobby);
+            // 特征匹配用 Dalamud 保存的原始 .text 副本：函数入口被 Hook 改写后（例如本插件上一次加载
+            // 留下的 Hook），直接扫描进程内存会找不到入口特征，导致不重启游戏就无法重新加载插件。
+            var scanBase = Plugin.SigScanner.IsCopy ? Plugin.SigScanner.TextSectionBase : textBase;
+            var chatAddresses = ChannelPacketCapture.Resolve(textBase, textSize, PacketChannel.Chat, scanBase);
+            var lobbyAddresses = ChannelPacketCapture.Resolve(textBase, textSize, PacketChannel.Lobby, scanBase);
             try
             {
                 ActiveInstance = this;

@@ -27,7 +27,15 @@ internal static unsafe class ChannelPacketCapture
         _ => throw new ArgumentOutOfRangeException(nameof(channel))
     };
 
-    internal static Addresses Resolve(nint textBase, int textSize, PacketChannel channel)
+    /// <param name="textBase">游戏进程里 .text 的真实地址（Hook 要装在这里）。</param>
+    /// <param name="textSize">.text 的大小。</param>
+    /// <param name="channel">要解析的通道。</param>
+    /// <param name="scanBase">
+    /// 用来做特征匹配的 .text 副本地址（Dalamud 启动时保存的原始字节），0 表示直接扫描进程内存。
+    /// ChatReceive / LobbyReceive 匹配的是函数入口，而入口一旦被 Hook 就会被改写成 jmp，
+    /// 并且 Hook 释放后这个 jmp 仍然保留；所以不重启游戏重新加载插件时，直接扫描进程内存会找不到特征。
+    /// </param>
+    internal static Addresses Resolve(nint textBase, int textSize, PacketChannel channel, nint scanBase = 0)
     {
         if (textBase == 0 || textSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(textBase));
@@ -37,7 +45,7 @@ internal static unsafe class ChannelPacketCapture
             PacketChannel.Lobby => (LobbyReceive, LobbySend),
             _ => throw new ArgumentOutOfRangeException(nameof(channel))
         };
-        var text = new ReadOnlySpan<byte>((void*)textBase, textSize);
+        var text = new ReadOnlySpan<byte>((void*)(scanBase != 0 ? scanBase : textBase), textSize);
         var receive = textBase + FindUnique(text, receivePattern);
         var call = FindUnique(text, sendPattern);
         var send = checked(textBase + call + 5 + BinaryPrimitives.ReadInt32LittleEndian(text.Slice(call + 1, 4)));
