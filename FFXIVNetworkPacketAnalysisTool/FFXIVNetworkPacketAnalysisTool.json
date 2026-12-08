@@ -4,7 +4,7 @@
     "Punchline": "FFXIV NPATool",
     "Description": "一个用于分析游戏内网络包详细内容的Debug工具，更推荐开发人员使用。",
     "InternalName": "FFXIVNetworkPacketAnalysisTool",
-    "AssemblyVersion": "0.1.3.0",
+    "AssemblyVersion": "0.1.4.0",
     "RepoUrl": "https://github.com/extrant/FFXIVNetworkPacketAnalysisTool",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
@@ -13,7 +13,7 @@
     "IsTestingExclusive": "False",
     "DownloadCount": 1919810,
     "LastUpdate": 0,
-    "DownloadLinkInstall": "https://raw.githubusercontent.com/extrant/FFXIVNetworkPacketAnalysisTool/refs/heads/main/latest.zip",
-    "DownloadLinkUpdate": "https://raw.githubusercontent.com/extrant/FFXIVNetworkPacketAnalysisTool/refs/heads/main/latest.zip",
+    "DownloadLinkInstall": "https://github.com/extrant/FFXIVNetworkPacketAnalysisTool/releases/latest/download/FFXIVNetworkPacketAnalysisTool.zip",
+    "DownloadLinkUpdate": "https://github.com/extrant/FFXIVNetworkPacketAnalysisTool/releases/latest/download/FFXIVNetworkPacketAnalysisTool.zip",
     "IconUrl": "https://raw.githubusercontent.com/extrant/IMGSave/refs/heads/main/FFXivStorkLauncher/NPATool.png"
 }
