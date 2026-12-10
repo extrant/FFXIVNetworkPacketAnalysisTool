@@ -2,18 +2,20 @@ using System;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
+using System.Security.Cryptography;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
 using Dalamud.Utility;
+using FFXIVNetworkPacketAnalysisTool.Mcp;
 using FFXIVNetworkPacketAnalysisTool.Utils;
 
 namespace FFXIVNetworkPacketAnalysisTool.Windows;
 
 /// <summary>
-/// 设置窗口：语言 / 界面、抓包、Opcode 数据来源、快捷键说明、关于。
+/// 设置窗口：语言 / 界面、抓包、Opcode 数据来源、MCP 服务、快捷键说明、关于。
 /// 所有设置修改后立即生效并保存，不需要「应用」按钮。
 /// </summary>
 public class ConfigWindow : Window, IDisposable
@@ -24,8 +26,17 @@ public class ConfigWindow : Window, IDisposable
     private const string YarukonUrl = "https://github.com/Yarukon";
     private const string OpcodeRepoUrl = "https://github.com/Yarukon/FFXIVNetworkOpcodes";
     private const string DiscordUrl = "https://discord.gg/g8QKPAnCBa";
+    private const string DalamudMcpUrl = "https://github.com/NiGuangOwO/DalamudMCP";
+    private const string McpGuideUrl = RepoUrl + "/blob/main/docs/mcp.md";
 
     private static readonly Vector4 WarnColor = new(1.00f, 0.76f, 0.30f, 1f);
+    private static readonly Vector4 OkColor = new(0.45f, 0.80f, 1.00f, 1f);
+
+    // MCP 标签页的编辑缓冲：输入过程中不重启服务，输入完成后才生效。
+    private int mcpPortEdit;
+    private string? mcpTokenEdit;
+    private bool mcpShowToken;
+    private DateTime mcpCopiedUntil;
 
     private readonly Plugin Plugin;
     private Configuration Configuration => Plugin.Configuration;
@@ -77,6 +88,12 @@ public class ConfigWindow : Window, IDisposable
         if (ImGui.BeginTabItem("Opcode###tabOpcode"))
         {
             DrawTabBody("opcode", DrawOpcodeTab);
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("MCP###tabMcp"))
+        {
+            DrawTabBody("mcp", DrawMcpTab);
             ImGui.EndTabItem();
         }
 
@@ -260,6 +277,138 @@ public class ConfigWindow : Window, IDisposable
         ImGui.TextColored(WarnColor, Loc.T("settings.opcode.cnOnly"));
         ImGui.PopTextWrapPos();
         Description(Loc.T("settings.opcode.cnOnly.desc"));
+    }
+
+    // ---------------------------------------------------------------- MCP
+
+    private void ApplyMcpSettings()
+    {
+        Configuration.Save();
+        Plugin.Mcp?.Apply();
+    }
+
+    private void CopyButton(string id, FontAwesomeIcon icon, string label, string text)
+    {
+        if (ImGuiComponents.IconButtonWithText(icon, $"{label}###{id}"))
+        {
+            ImGui.SetClipboardText(text);
+            mcpCopiedUntil = DateTime.Now.AddSeconds(3);
+        }
+    }
+
+    private string McpUrl => $"http://127.0.0.1:{Configuration.McpPort}/mcp";
+
+    private string McpClaudeCommand()
+    {
+        var command = $"claude mcp add --transport http npatool {McpUrl}";
+        if (!string.IsNullOrEmpty(Configuration.McpToken))
+            command += $" --header \"Authorization: Bearer {Configuration.McpToken}\"";
+        return command;
+    }
+
+    private string McpJsonConfig()
+    {
+        var headers = string.IsNullOrEmpty(Configuration.McpToken)
+            ? ""
+            : $",\n      \"headers\": {{ \"Authorization\": \"Bearer {Configuration.McpToken}\" }}";
+        return "{\n  \"mcpServers\": {\n    \"npatool\": {\n      \"type\": \"http\",\n      \"url\": \"" + McpUrl + "\"" + headers + "\n    }\n  }\n}";
+    }
+
+    private void DrawMcpTab()
+    {
+        var mcp = Plugin.Mcp;
+
+        Section(Loc.T("mcp.section.service"));
+
+        bool enabled = Configuration.McpEnabled;
+        if (ImGui.Checkbox($"{Loc.T("mcp.enable")}###mcpEnable", ref enabled))
+        {
+            Configuration.McpEnabled = enabled;
+            ApplyMcpSettings();
+        }
+        Description(Loc.T("mcp.enable.desc"));
+
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+        ImGui.PushTextWrapPos(0f);
+        if (mcp is { IsRunning: true })
+        {
+            ImGui.TextColored(OkColor, Loc.F("mcp.status.running", mcp.Url));
+            ImGui.TextDisabled(Loc.F("mcp.status.stats", mcp.ToolCount, mcp.RequestCount));
+        }
+        else if (enabled && mcp != null && mcp.LastError.Length > 0)
+        {
+            ImGui.TextColored(WarnColor, Loc.F("mcp.status.failed", mcp.LastError));
+            ImGui.TextDisabled(Loc.T("mcp.status.failed.hint"));
+        }
+        else
+        {
+            ImGui.TextDisabled(Loc.T("mcp.status.stopped"));
+        }
+        ImGui.PopTextWrapPos();
+
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
+        if (mcpPortEdit == 0)
+            mcpPortEdit = Configuration.McpPort;
+        ImGui.SetNextItemWidth(InputWidth());
+        ImGui.InputInt($"{Loc.T("mcp.port")}###mcpPort", ref mcpPortEdit, 0, 0);
+        if (ImGui.IsItemDeactivatedAfterEdit())
+        {
+            mcpPortEdit = Math.Clamp(mcpPortEdit, 1024, 65535);
+            if (mcpPortEdit != Configuration.McpPort)
+            {
+                Configuration.McpPort = mcpPortEdit;
+                ApplyMcpSettings();
+            }
+        }
+        Description(Loc.T("mcp.port.desc"));
+
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
+        mcpTokenEdit ??= Configuration.McpToken;
+        ImGui.SetNextItemWidth(InputWidth());
+        ImGui.InputTextWithHint($"{Loc.T("mcp.token")}###mcpToken", Loc.T("mcp.token.hint"), ref mcpTokenEdit, 128,
+            mcpShowToken ? ImGuiInputTextFlags.None : ImGuiInputTextFlags.Password);
+        if (ImGui.IsItemDeactivatedAfterEdit())
+        {
+            mcpTokenEdit = mcpTokenEdit.Trim();
+            if (mcpTokenEdit != Configuration.McpToken)
+            {
+                Configuration.McpToken = mcpTokenEdit;
+                ApplyMcpSettings();
+            }
+        }
+
+        if (ImGui.Button($"{Loc.T("mcp.token.generate")}###mcpTokenGenerate"))
+        {
+            mcpTokenEdit = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            Configuration.McpToken = mcpTokenEdit;
+            ApplyMcpSettings();
+        }
+        ImGui.SameLine();
+        if (ImGui.Button($"{Loc.T(mcpShowToken ? "mcp.token.hide" : "mcp.token.show")}###mcpTokenShow"))
+            mcpShowToken = !mcpShowToken;
+        Description(Loc.T("mcp.token.desc"));
+
+        Section(Loc.T("mcp.section.client"));
+        Description(Loc.T("mcp.client.desc"));
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+        CopyButton("mcpCopyUrl", FontAwesomeIcon.Copy, Loc.T("mcp.copy.url"), McpUrl);
+        CopyButton("mcpCopyClaude", FontAwesomeIcon.Copy, Loc.T("mcp.copy.claude"), McpClaudeCommand());
+        CopyButton("mcpCopyJson", FontAwesomeIcon.Copy, Loc.T("mcp.copy.json"), McpJsonConfig());
+        if (DateTime.Now < mcpCopiedUntil)
+            ImGui.TextColored(OkColor, Loc.T("mcp.copied"));
+
+        Section(Loc.T("mcp.section.pair"));
+        Description(Loc.T("mcp.pair.desc"));
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+        ImGui.TextUnformatted(Loc.F("mcp.pair.ipc", McpService.IpcName));
+        Description(Loc.T("mcp.pair.ipc.desc"));
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+        LinkButton("mcpGuide", FontAwesomeIcon.Book, Loc.T("mcp.pair.guide"), McpGuideUrl);
+        ImGui.SameLine();
+        LinkButton("dalamudMcp", FontAwesomeIcon.Globe, "DalamudMCP", DalamudMcpUrl);
+
+        Section(Loc.T("mcp.section.safety"));
+        Description(Loc.T("mcp.safety.desc"));
     }
 
     // ---------------------------------------------------------------- 帮助

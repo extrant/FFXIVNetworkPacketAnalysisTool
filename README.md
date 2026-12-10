@@ -32,6 +32,8 @@ FFXIV Network Packet Analysis Tool 以下简称 FFXIV NPATool 是一个用于分
   - 按方向过滤（发包/收包）。
   - 按Opcode名称搜索。
   - 仅显示已知Opcode。
+  - 精确匹配：`=DOWN_Init` 不会匹配到 `DOWN_InitZone`，排除写作 `!=DOWN_Init`。
+  - 过滤方案：过滤框右侧的书签按钮可以把当前过滤保存为方案，之后一键切换（内置示例「隐藏心跳包」）。过滤框内容在重启后保留。
 
 - **数据包详细分析**：
   - 十六进制数据查看。
@@ -46,6 +48,8 @@ FFXIV Network Packet Analysis Tool 以下简称 FFXIV NPATool 是一个用于分
   - 右键一键「只看 / 隐藏」某种包，键盘快捷键操作。
 
 - **多语言界面**：简体中文 / English / 日本語，默认跟随 Dalamud 界面语言。
+
+- **MCP 服务**：内置 [MCP](https://modelcontextprotocol.io/) 服务（默认关闭），让 Claude Code 等 AI 客户端读取并分析抓到的包；可与 [DalamudMCP](https://github.com/NiGuangOwO/DalamudMCP) 搭配，自动完成「做一个操作 → 找出对应的包 → 解析字段」。只读取已抓到的包，不会发送任何包。详见 [MCP 使用说明](docs/mcp.md)。
 
 ## 安装
 
@@ -169,6 +173,11 @@ public unsafe struct YourOpcodeName
 - `Language`：界面语言（0 自动 / 1 简体中文 / 2 English / 3 日本語）
 - `CompactToolbar`：工具栏只显示图标
 - `ListPanelRatio`：包列表占分栏的比例
+- `FilterText` / `ActorControlFilterText`：上次的过滤框内容
+- `FilterPresets`：保存的过滤方案
+- `McpEnabled`：启用 MCP 服务（默认关闭）
+- `McpPort`：MCP 服务端口（默认 18778，只监听 127.0.0.1）
+- `McpToken`：MCP 访问令牌（留空则不验证）
 
 以上选项都可以在设置窗口（工具栏右侧的齿轮图标）里修改。
 

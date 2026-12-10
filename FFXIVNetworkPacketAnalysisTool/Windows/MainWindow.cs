@@ -19,6 +19,7 @@ using System.Numerics;
 using System.Text.Json;
 using System.Threading;
 using System.ComponentModel;
+using FFXIVNetworkPacketAnalysisTool.Mcp;
 using FFXIVNetworkPacketAnalysisTool.Utils;
 using FFXIVNetworkPacketAnalysisTool.PacketStructures;
 using System.Reflection;
@@ -136,6 +137,13 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         private List<PacketInfo> _filtered = new();
         private FilterKey _filterKey;
         private bool _filterValid;
+
+        // 过滤方案
+        private const int MaxFilterPresets = 50;
+        private const int MaxPresetNameLength = 40;
+        private string _presetNameInput = "";
+        private FilterPreset? _deletedPreset;
+        private int _deletedPresetIndex;
         private int _packetsVersion;
 
         // 列表
@@ -175,6 +183,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         private bool _toolbarFirst;
 
         private bool _settingsLoaded;
+        private long _nextPacketId;
+        private PacketInfo? _pendingShowPacket;
         private long _listFocusTick;
 
         private int MaxPacketsInSession => Plugin.Configuration.MaxPacketsPerSession;
@@ -184,8 +194,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         private readonly record struct FilterKey(
             long SessionId, int Version, string Filter, string ActorFilter,
             bool Send, bool Receive, bool Zone, bool Chat, bool Lobby, bool KnownOnly);
-
-        private readonly record struct FilterToken(bool Exclude, string Term);
 
         public MainWindow(Plugin plugin, string goatImagePath)
             : base(BuildWindowTitle())
@@ -199,6 +207,21 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             };
 
             Plugin = plugin;
+
+            // 过滤条件在重启后保留；首次运行时放一个示例方案，方便发现这个功能。
+            var cfg = plugin.Configuration;
+            _filterText = cfg.FilterText ?? "";
+            _actorControlIdFilterText = cfg.ActorControlFilterText ?? "";
+            if (!cfg.FilterPresetsSeeded)
+            {
+                cfg.FilterPresetsSeeded = true;
+                cfg.FilterPresets.Add(new FilterPreset
+                {
+                    Name = Loc.T("preset.default.heartbeat"),
+                    Filter = "!=UP_PingSync, !=DOWN_Init, !KeepAlive",
+                });
+                cfg.Save();
+            }
 
             _activeSession = new PacketSession(DateTime.Now.Ticks, $"Session {_sessionCounter}");
             _currentSession = _activeSession;
@@ -214,6 +237,10 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         /// </summary>
         private void OnFrameworkUpdate(IFramework framework)
         {
+            // 每帧入库：窗口关着也继续记录（MCP 需要随时能读到最新的包）。
+            LoadSettingsFromConfig();
+            ProcessIncomingPackets();
+
             if (!IsOpen || Environment.TickCount64 - _listFocusTick > 150)
                 return;
 
@@ -278,11 +305,11 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         public override void Draw()
         {
             LoadSettingsFromConfig();
-            ProcessIncomingPackets();
 
             DrawToolbar();
             DrawFilterBar();
             DrawAdvancedPanel();
+            PersistFilterText();
             DrawSessionTabs();
 
             var avail = ImGui.GetContentRegionAvail();
@@ -304,6 +331,7 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             int processedCount = 0;
             while (processedCount < 200 && Plugin.MyNetRe.PacketQueue.TryDequeue(out var packet))
             {
+                packet.Id = ++_nextPacketId;
                 packet.SessionId = _activeSession.SessionId;
                 _activeSession.Packets.Add(packet);
                 processedCount++;
@@ -470,6 +498,116 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             ImGui.SetClipboardText(text);
             SetStatus(Loc.F("status.copied", what));
         }
+
+        // ---------------------------------------------------------------- MCP 接口（全部在游戏主线程调用）
+
+        internal NpaSnapshot McpSnapshot()
+        {
+            ProcessIncomingPackets();
+
+            var sessions = new NpaSessionSnapshot[_sessions.Count];
+            for (int i = 0; i < _sessions.Count; i++)
+            {
+                var session = _sessions[i];
+                sessions[i] = new NpaSessionSnapshot(
+                    session.SessionId, session.SessionName, session == _activeSession, session == _currentSession,
+                    session.Packets.ToArray());
+            }
+
+            var presetList = Plugin.Configuration.FilterPresets;
+            var presets = new NpaFilterPreset[presetList.Count];
+            for (int i = 0; i < presetList.Count; i++)
+                presets[i] = new NpaFilterPreset(presetList[i].Name, presetList[i].ToSpec());
+
+            return new NpaSnapshot(
+                IsCapturing, _nextPacketId, Plugin.MyNetRe?.PacketQueue.Count ?? 0, MaxPacketsInSession, sessions,
+                CurrentFilterSpec(), presets);
+        }
+
+        internal PacketFilterSpec McpSetFilter(PacketFilterSpec spec)
+        {
+            ApplyFilterSpec(spec);
+            return CurrentFilterSpec();
+        }
+
+        /// <summary>保存过滤方案。成功返回 null，否则返回给 MCP 客户端看的原因。</summary>
+        internal string? McpSaveFilterPreset(string name, PacketFilterSpec spec, bool overwrite) =>
+            SaveFilterPreset(name, spec, overwrite) switch
+            {
+                PresetSaveResult.Exists => $"A filter preset named '{name.Trim()}' already exists. Pass overwrite=true to replace it.",
+                PresetSaveResult.Full => $"The preset limit ({MaxFilterPresets}) is reached. Ask the user to delete one in the plugin window.",
+                _ => null,
+            };
+
+        internal void McpSetCapture(bool enabled) => SetCapture(enabled);
+
+        internal long McpNewSession(string? name)
+        {
+            StartNewSession();
+            if (!string.IsNullOrWhiteSpace(name))
+                _activeSession.SessionName = name.Trim();
+            return _activeSession.SessionId;
+        }
+
+        internal bool McpShowPacket(long packetId)
+        {
+            foreach (var session in _sessions)
+            {
+                var packet = session.Packets.Find(p => p.Id == packetId);
+                if (packet == null)
+                    continue;
+
+                IsOpen = true;
+                if (_currentSession != session)
+                {
+                    _pendingSessionSwitch = session.SessionId;
+                    SwitchSession(session);
+                }
+
+                _pendingShowPacket = packet;
+                return true;
+            }
+
+            return false;
+        }
+
+        private NpaStructView BuildStructView(Type structType, PacketInfo? packet)
+        {
+            // 不使用界面那边按「当前选中包」建立的缓存，直接重新展开字段。
+            var fields = PacketFieldFlattener.Flatten(structType);
+            int headerOffset = packet?.PacketHeaderSize ?? 0;
+            var views = new NpaStructField[fields.Count];
+
+            for (int i = 0; i < fields.Count; i++)
+            {
+                string? value = null;
+                bool isError = false;
+                if (packet != null)
+                    value = FormatFieldValue(packet, structType, fields[i], headerOffset, out isError);
+
+                views[i] = new NpaStructField(
+                    fields[i].Offset, fields[i].Path, fields[i].FieldType.Name,
+                    GetFieldByteSize(fields[i].FieldType), value, isError);
+            }
+
+            return new NpaStructView(structType.Name, GetTypeSizeSafe(structType, 0), views);
+        }
+
+        internal NpaStructView? McpParseStruct(PacketInfo packet)
+        {
+            if (packet.RawData == null)
+                return null;
+
+            var structType = FindStructType(packet.OpcodeName);
+            return structType == null ? null : BuildStructView(structType, packet);
+        }
+
+        internal NpaStructView? McpDescribeStruct(string name)
+        {
+            var structType = FindStructType(name);
+            return structType == null ? null : BuildStructView(structType, null);
+        }
+
 
         // ---------------------------------------------------------------- 小工具
 
@@ -708,6 +846,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             ImGui.SameLine(0, style.ItemInnerSpacing.X);
             ImGuiComponents.HelpMarker(Loc.T("filter.help"));
 
+            DrawFilterPresetButton();
+
             FlowSeparator();
 
             bool send = cfg.ShowSendPackets;
@@ -764,6 +904,236 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 if (ImGui.Button(resetLabel))
                     ResetFilters();
                 Tooltip(Loc.T("filter.reset.tip"));
+            }
+        }
+
+        // ---------------------------------------------------------------- 过滤方案
+
+        private PacketFilterSpec CurrentFilterSpec()
+        {
+            var cfg = Plugin.Configuration;
+            return new PacketFilterSpec(
+                _filterText, _actorControlIdFilterText,
+                cfg.ShowSendPackets, cfg.ShowReceivePackets,
+                cfg.ShowZonePackets, cfg.ShowChatPackets, cfg.ShowLobbyPackets, cfg.ShowOnlyKnownOpcodes).Normalized();
+        }
+
+        private void ApplyFilterSpec(PacketFilterSpec spec)
+        {
+            spec = spec.Normalized();
+            var cfg = Plugin.Configuration;
+            _filterText = spec.Text;
+            _actorControlIdFilterText = spec.ActorControl;
+            cfg.FilterText = spec.Text;
+            cfg.ActorControlFilterText = spec.ActorControl;
+            cfg.ShowSendPackets = spec.Send;
+            cfg.ShowReceivePackets = spec.Receive;
+            cfg.ShowZonePackets = spec.Zone;
+            cfg.ShowChatPackets = spec.Chat;
+            cfg.ShowLobbyPackets = spec.Lobby;
+            cfg.ShowOnlyKnownOpcodes = spec.KnownOnly;
+            cfg.Save();
+        }
+
+        /// <summary>过滤框内容变了就写进配置；正在输入时先不写，等输入完成。</summary>
+        private void PersistFilterText()
+        {
+            var cfg = Plugin.Configuration;
+            if (cfg.FilterText == _filterText && cfg.ActorControlFilterText == _actorControlIdFilterText)
+                return;
+            if (ImGui.IsAnyItemActive())
+                return;
+
+            cfg.FilterText = _filterText;
+            cfg.ActorControlFilterText = _actorControlIdFilterText;
+            cfg.Save();
+        }
+
+        private enum PresetSaveResult
+        {
+            Saved,
+            Exists,
+            Full,
+        }
+
+        private PresetSaveResult SaveFilterPreset(string name, PacketFilterSpec spec, bool overwrite)
+        {
+            var cfg = Plugin.Configuration;
+            name = name.Trim();
+            if (name.Length > MaxPresetNameLength)
+                name = name[..MaxPresetNameLength];
+
+            var preset = FilterPreset.FromSpec(name, spec.Normalized());
+            int index = cfg.FilterPresets.FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (index >= 0)
+            {
+                if (!overwrite)
+                    return PresetSaveResult.Exists;
+                cfg.FilterPresets[index] = preset;
+            }
+            else
+            {
+                if (cfg.FilterPresets.Count >= MaxFilterPresets)
+                    return PresetSaveResult.Full;
+                cfg.FilterPresets.Add(preset);
+            }
+
+            cfg.Save();
+            return PresetSaveResult.Saved;
+        }
+
+        /// <summary>把一组过滤条件写成人能读的几行字，用在方案的悬停提示和保存前的预览里。</summary>
+        private static string DescribeFilter(PacketFilterSpec spec)
+        {
+            var parts = new List<string>();
+            if (spec.Text.Length > 0)
+                parts.Add(spec.Text);
+            if (spec.ActorControl.Length > 0)
+                parts.Add($"ActorControl ID: {spec.ActorControl}");
+
+            if (!spec.Send && !spec.Receive)
+                parts.Add(Loc.T("preset.desc.nothing"));
+            else if (!spec.Receive)
+                parts.Add(Loc.T("preset.desc.sendOnly"));
+            else if (!spec.Send)
+                parts.Add(Loc.T("preset.desc.recvOnly"));
+
+            if (!(spec.Zone && spec.Chat && spec.Lobby))
+            {
+                var channels = new List<string>();
+                if (spec.Zone) channels.Add("Zone");
+                if (spec.Chat) channels.Add("Chat");
+                if (spec.Lobby) channels.Add("Lobby");
+                parts.Add(channels.Count == 0
+                    ? Loc.T("preset.desc.nothing")
+                    : Loc.F("preset.desc.channels", string.Join(" / ", channels)));
+            }
+
+            if (spec.KnownOnly)
+                parts.Add(Loc.T("filter.knownOnly"));
+
+            return parts.Count == 0 ? Loc.T("preset.desc.none") : string.Join("\n", parts.Distinct());
+        }
+
+        private void DrawFilterPresetButton()
+        {
+            var style = ImGui.GetStyle();
+            float em = ImGui.GetFontSize();
+
+            ImGui.SameLine(0, style.ItemInnerSpacing.X);
+            if (ImGuiComponents.IconButton("filterPresets", FontAwesomeIcon.Bookmark))
+            {
+                _deletedPreset = null;
+                ImGui.OpenPopup("FilterPresetsPopup");
+            }
+            Tooltip(Loc.T("preset.button.tip"));
+
+            ImGui.SetNextWindowSizeConstraints(new Vector2(em * 20f, 0f), new Vector2(em * 32f, em * 40f));
+            if (!ImGui.BeginPopup("FilterPresetsPopup"))
+                return;
+
+            DrawFilterPresetsPopup();
+            ImGui.EndPopup();
+        }
+
+        private void DrawFilterPresetsPopup()
+        {
+            var cfg = Plugin.Configuration;
+            var style = ImGui.GetStyle();
+            float em = ImGui.GetFontSize();
+            var current = CurrentFilterSpec();
+            float iconButtonWidth = ImGui.GetFrameHeight() + style.FramePadding.X * 2f;
+
+            ImGui.TextDisabled(Loc.T("preset.title"));
+            ImGui.Separator();
+
+            if (cfg.FilterPresets.Count == 0 && _deletedPreset == null)
+            {
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextDisabled(Loc.T("preset.empty"));
+                ImGui.PopTextWrapPos();
+            }
+
+            // 点方案名称 = 应用（当前正在生效的方案会高亮）；右侧垃圾桶 = 删除，可撤销。
+            int deleteIndex = -1;
+            for (int i = 0; i < cfg.FilterPresets.Count; i++)
+            {
+                var preset = cfg.FilterPresets[i];
+                var spec = preset.ToSpec();
+                float width = Math.Max(ImGui.GetContentRegionAvail().X - iconButtonWidth - style.ItemSpacing.X, em * 8f);
+
+                ImGui.AlignTextToFramePadding();
+                if (ImGui.Selectable($"{preset.Name}###filterPreset{i}", spec == current, ImGuiSelectableFlags.None, new Vector2(width, 0f)))
+                {
+                    ApplyFilterSpec(spec);
+                    SetStatus(Loc.F("preset.applied", preset.Name));
+                }
+                Tooltip(DescribeFilter(spec));
+
+                ImGui.SameLine();
+                if (ImGuiComponents.IconButton($"deleteFilterPreset{i}", FontAwesomeIcon.Trash))
+                    deleteIndex = i;
+                Tooltip(Loc.T("preset.delete.tip"));
+            }
+
+            if (deleteIndex >= 0)
+            {
+                _deletedPreset = cfg.FilterPresets[deleteIndex];
+                _deletedPresetIndex = deleteIndex;
+                cfg.FilterPresets.RemoveAt(deleteIndex);
+                cfg.Save();
+            }
+
+            if (_deletedPreset != null)
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextDisabled(Loc.F("preset.deleted", _deletedPreset.Name));
+                ImGui.SameLine();
+                if (ImGui.Button($"{Loc.T("preset.undo")}###undoDeleteFilterPreset"))
+                {
+                    cfg.FilterPresets.Insert(Math.Min(_deletedPresetIndex, cfg.FilterPresets.Count), _deletedPreset);
+                    _deletedPreset = null;
+                    cfg.Save();
+                }
+            }
+
+            ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+            ImGui.Separator();
+
+            // 保存：先让人看到将要保存的是什么，再起名字。
+            ImGui.TextDisabled(Loc.T("preset.save.title"));
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextUnformatted(DescribeFilter(current));
+            ImGui.PopTextWrapPos();
+
+            var name = _presetNameInput.Trim();
+            bool exists = cfg.FilterPresets.Exists(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            var saveLabel = Loc.T(exists ? "preset.overwrite" : "preset.save");
+            float saveWidth = ImGui.CalcTextSize(saveLabel).X + style.FramePadding.X * 2f;
+
+            ImGui.SetNextItemWidth(Math.Max(ImGui.GetContentRegionAvail().X - saveWidth - style.ItemSpacing.X, em * 8f));
+            bool submitted = ImGui.InputTextWithHint("###filterPresetName", Loc.T("preset.name.hint"), ref _presetNameInput,
+                MaxPresetNameLength, ImGuiInputTextFlags.EnterReturnsTrue);
+
+            ImGui.SameLine();
+            ImGui.BeginDisabled(name.Length == 0);
+            submitted |= ImGui.Button($"{saveLabel}###saveFilterPreset");
+            ImGui.EndDisabled();
+
+            if (submitted && name.Length > 0)
+            {
+                if (SaveFilterPreset(name, current, true) == PresetSaveResult.Full)
+                {
+                    SetStatus(Loc.F("preset.full", MaxFilterPresets), true);
+                }
+                else
+                {
+                    SetStatus(Loc.F("preset.saved", name));
+                    _presetNameInput = "";
+                    _deletedPreset = null;
+                }
+
+                ImGui.CloseCurrentPopup();
             }
         }
 
@@ -967,6 +1337,24 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
         {
             var filtered = GetFilteredPackets();
             int total = _currentSession.Packets.Count;
+
+            // MCP 请求定位某个包：等会话切换完成后再选中并滚动过去。
+            if (_pendingShowPacket != null && _pendingSessionSwitch == 0)
+            {
+                var target = _pendingShowPacket;
+                _pendingShowPacket = null;
+                if (_currentSession.Packets.Contains(target))
+                {
+                    _selectedPackets.Clear();
+                    _selectedPackets.Add(target);
+                    _selectedPacket = target;
+                    _lastClickedPacket = target;
+                    _scrollToBottom = false;
+                    int index = filtered.IndexOf(target);
+                    if (index >= 0)
+                        _scrollToIndex = index;
+                }
+            }
 
             if (filtered.Count == 0)
             {
@@ -1232,6 +1620,8 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             bool known = packet.OpcodeName != "Unknown" && !string.IsNullOrWhiteSpace(packet.OpcodeName);
             var opcodeHex = $"0x{packet.Opcode:X4}";
             var filterTerm = known ? packet.OpcodeName : opcodeHex;
+            // 精确匹配：隐藏 DOWN_Init 时不会连带隐藏 DOWN_InitZone。
+            var filterExpr = PacketFilter.ExactTerm(filterTerm);
 
             ImGui.TextDisabled(known ? $"{packet.OpcodeName}  {opcodeHex}" : opcodeHex);
             ImGui.Separator();
@@ -1252,13 +1642,13 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
 
             // 直接从包生成过滤条件，不用手打 Opcode。
             if (ImGui.MenuItem($"{Loc.F("menu.filterOnly", filterTerm)}###ctxFilterOnly"))
-                _filterText = filterTerm;
+                _filterText = filterExpr;
 
             if (ImGui.MenuItem($"{Loc.F("menu.filterExclude", filterTerm)}###ctxFilterExclude"))
             {
                 _filterText = string.IsNullOrWhiteSpace(_filterText)
-                    ? $"!{filterTerm}"
-                    : $"{_filterText.TrimEnd().TrimEnd(',', '，')}, !{filterTerm}";
+                    ? $"!{filterExpr}"
+                    : $"{_filterText.TrimEnd().TrimEnd(',', '，')}, !{filterExpr}";
             }
 
             ImGui.Separator();
@@ -1357,32 +1747,13 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             if (_filterValid && key == _filterKey)
                 return _filtered;
 
-            var tokens = ParseFilterTokens(_filterText);
-            bool hasActorFilter = !string.IsNullOrWhiteSpace(_actorControlIdFilterText);
+            var filter = new PacketFilter(CurrentFilterSpec());
             var result = new List<PacketInfo>(_currentSession.Packets.Count);
 
             foreach (var p in _currentSession.Packets)
             {
-                if (p.Channel == PacketChannel.Zone && !cfg.ShowZonePackets ||
-                    p.Channel == PacketChannel.Chat && !cfg.ShowChatPackets ||
-                    p.Channel == PacketChannel.Lobby && !cfg.ShowLobbyPackets)
-                    continue;
-
-                if (p.Direction == PacketDirection.Send && !cfg.ShowSendPackets)
-                    continue;
-                if (p.Direction == PacketDirection.Receive && !cfg.ShowReceivePackets)
-                    continue;
-
-                if (cfg.ShowOnlyKnownOpcodes && p.OpcodeName == "Unknown")
-                    continue;
-
-                if (hasActorFilter && !MatchesActorControlIdFilter(p, _actorControlIdFilterText))
-                    continue;
-
-                if (tokens.Count > 0 && !MatchesPacketFilter(p, tokens))
-                    continue;
-
-                result.Add(p);
+                if (filter.Matches(p))
+                    result.Add(p);
             }
 
             _filtered = result;
@@ -1391,68 +1762,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
             return result;
         }
 
-        private static List<FilterToken> ParseFilterTokens(string filterText)
-        {
-            var tokens = new List<FilterToken>();
-            if (string.IsNullOrWhiteSpace(filterText))
-                return tokens;
-
-            foreach (var token in filterText.Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                var isExclude = token.StartsWith('!') || token.StartsWith('！');
-                var term = isExclude ? token[1..].Trim() : token;
-                if (term.Length > 0)
-                    tokens.Add(new FilterToken(isExclude, term));
-            }
-
-            return tokens;
-        }
-
-        private static bool MatchesPacketFilter(PacketInfo packet, List<FilterToken> tokens)
-        {
-            bool hasIncludeToken = false;
-            bool matchedIncludeToken = false;
-
-            foreach (var token in tokens)
-            {
-                var matches = MatchesPacketFilterToken(packet, token.Term);
-                if (token.Exclude)
-                {
-                    if (matches)
-                        return false;
-
-                    continue;
-                }
-
-                hasIncludeToken = true;
-                if (matches)
-                    matchedIncludeToken = true;
-            }
-
-            return !hasIncludeToken || matchedIncludeToken;
-        }
-
-        private static bool MatchesPacketFilterToken(PacketInfo packet, string keyword)
-        {
-            var keywordNoPrefix = keyword.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                ? keyword[2..]
-                : keyword;
-
-            if (packet.Channel.ToString().Equals(keyword, StringComparison.OrdinalIgnoreCase) ||
-                packet.OpcodeName.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-                packet.Opcode.ToString("X4").Contains(keywordNoPrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            if (packet.TargetID.ToString("X8").Contains(keywordNoPrefix, StringComparison.OrdinalIgnoreCase) ||
-                packet.TargetID.ToString().Contains(keyword, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return TryParseUnsignedIntKeyword(keyword, out var targetId) && packet.TargetID == targetId;
-        }
         private void SaveCurrentSessionLog()
         {
             try
@@ -1529,101 +1838,6 @@ namespace FFXIVNetworkPacketAnalysisTool.Windows
                 rawHex);
         }
 
-        private static bool MatchesActorControlIdFilter(PacketInfo packet, string filterText)
-        {
-            if (!IsActorControlOpcode(packet.OpcodeName))
-                return false;
-
-            if (!TryGetActorControlId(packet, out var actorControlId))
-                return false;
-
-            var keyword = filterText.Trim();
-            if (keyword.Length == 0)
-                return true;
-
-            var enumName = Enum.GetName(typeof(ActorControlId), (ActorControlId)actorControlId);
-
-            foreach (var token in keyword.Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                if (TryParseUnsignedShortKeyword(token, out var parsedId))
-                {
-                    if (parsedId == actorControlId)
-                        return true;
-
-                    continue;
-                }
-
-                if (!string.IsNullOrEmpty(enumName) &&
-                    enumName.Contains(token, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static bool TryParseUnsignedIntKeyword(string keyword, out uint value)
-        {
-            value = 0;
-            if (string.IsNullOrWhiteSpace(keyword))
-                return false;
-
-            keyword = keyword.Trim();
-            if (keyword.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            {
-                return uint.TryParse(keyword[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
-            }
-
-            if (uint.TryParse(keyword, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
-            {
-                return true;
-            }
-
-            return uint.TryParse(keyword, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
-        }
-
-        private static bool TryParseUnsignedShortKeyword(string keyword, out ushort value)
-        {
-            value = 0;
-            if (string.IsNullOrWhiteSpace(keyword))
-                return false;
-
-            keyword = keyword.Trim();
-            if (keyword.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            {
-                return ushort.TryParse(keyword[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
-            }
-
-            if (ushort.TryParse(keyword, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
-            {
-                return true;
-            }
-
-            return ushort.TryParse(keyword, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
-        }
-
-        private static bool IsActorControlOpcode(string opcodeName)
-        {
-            return opcodeName == "ActorControl" ||
-                   opcodeName == "ActorControlSelf" ||
-                   opcodeName == "ActorControlTarget" ||
-                   opcodeName == "DOWN_ActorControl" ||
-                   opcodeName == "DOWN_ActorControlSelf" ||
-                   opcodeName == "DOWN_ActorControlTarget";
-        }
-
-        private static bool TryGetActorControlId(PacketInfo packet, out ushort actorControlId)
-        {
-            actorControlId = 0;
-
-            const int packetHeaderSize = 0x20;
-            if (packet.RawData == null || packet.RawData.Length < packetHeaderSize + sizeof(ushort))
-                return false;
-
-            actorControlId = BitConverter.ToUInt16(packet.RawData, packetHeaderSize);
-            return true;
-        }
         // ---------------------------------------------------------------- 详情面板
 
         private void DrawPacketDetail()

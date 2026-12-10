@@ -75,21 +75,27 @@ public static partial class Loc
             "过滤语法（Ctrl+F 可以直接跳到过滤框）：\n" +
             "- 多个条件用逗号分隔，满足任意一个就显示：Effect, ActorControl\n" +
             "- 前面加 ! 表示排除：!Ping, !UpdatePosition\n" +
+            "- 前面加 = 表示精确匹配：=DOWN_Init 不会匹配到 DOWN_InitZone，也可以写 !=DOWN_Init\n" +
             "- 可以匹配 Opcode 名称、Opcode 十六进制（0x1AB 或 1AB）、通道（Zone / Chat / Lobby）、TargetID\n" +
             "- 不区分大小写\n" +
-            "也可以在列表里右键某个包，直接选择「只看」或「隐藏」这种包。",
+            "也可以在列表里右键某个包，直接选择「只看」或「隐藏」这种包。\n" +
+            "过滤框右侧的书签按钮可以把当前过滤保存为方案。",
             "Filter syntax (Ctrl+F jumps to the filter box):\n" +
             "- Separate terms with commas; a packet is shown if it matches any of them: Effect, ActorControl\n" +
             "- Prefix a term with ! to exclude it: !Ping, !UpdatePosition\n" +
+            "- Prefix a term with = for an exact match: =DOWN_Init does not match DOWN_InitZone; !=DOWN_Init also works\n" +
             "- Terms match the opcode name, opcode in hex (0x1AB or 1AB), channel (Zone / Chat / Lobby) or TargetID\n" +
             "- Matching is case-insensitive\n" +
-            "You can also right-click a packet in the list and choose \"Show only\" or \"Hide\".",
+            "You can also right-click a packet in the list and choose \"Show only\" or \"Hide\".\n" +
+            "The bookmark button next to the filter box saves the current filter as a preset.",
             "フィルターの書き方（Ctrl+F でフィルター欄に移動）：\n" +
             "- カンマ区切りで複数指定。どれか 1 つに一致すれば表示：Effect, ActorControl\n" +
             "- 先頭に ! を付けると除外：!Ping, !UpdatePosition\n" +
+            "- 先頭に = を付けると完全一致：=DOWN_Init は DOWN_InitZone に一致しません。!=DOWN_Init も使えます\n" +
             "- Opcode 名、Opcode の 16 進（0x1AB または 1AB）、チャンネル（Zone / Chat / Lobby）、TargetID に一致\n" +
             "- 大文字と小文字は区別しません\n" +
-            "リストのパケットを右クリックして「のみ表示」「非表示」を選ぶこともできます。"),
+            "リストのパケットを右クリックして「のみ表示」「非表示」を選ぶこともできます。\n" +
+            "フィルター欄の右にあるブックマークボタンで、現在のフィルターをプリセットとして保存できます。"),
         ["filter.clear"] = ("清除", "Clear", "クリア"),
         ["filter.send.tip"] = ("显示客户端发往服务器的包。", "Show packets sent from the client to the server.", "クライアントからサーバーへ送信したパケットを表示します。"),
         ["filter.recv.tip"] = ("显示服务器发给客户端的包。", "Show packets received from the server.", "サーバーから受信したパケットを表示します。"),
@@ -285,6 +291,91 @@ public static partial class Loc
         ["resend.error.send"] = ("重发失败：{0}", "Resend failed: {0}", "再送に失敗しました: {0}"),
         ["resend.error.range"] = ("偏移超出数据范围", "The offset is outside the packet data", "オフセットがデータ範囲外です"),
         ["resend.error.read"] = ("无法读取字段值", "Could not read the field value", "フィールド値を読み取れません"),
+
+        // ---- 过滤方案
+        ["preset.button.tip"] = (
+            "过滤方案：把当前的过滤条件存起来，以后一键切换。",
+            "Filter presets: save the current filter and switch back to it with one click.",
+            "フィルタープリセット：現在のフィルターを保存し、ワンクリックで切り替えられます。"),
+        ["preset.title"] = ("已保存的过滤方案（点击应用）", "Saved filter presets (click to apply)", "保存済みのフィルタープリセット（クリックで適用）"),
+        ["preset.empty"] = (
+            "还没有保存的方案。先设置好过滤条件，再在下面起个名字保存。",
+            "No presets yet. Set up a filter, then give it a name below to save it.",
+            "プリセットはまだありません。フィルターを設定してから、下で名前を付けて保存してください。"),
+        ["preset.applied"] = ("已应用过滤方案：{0}", "Applied filter preset: {0}", "フィルタープリセットを適用しました: {0}"),
+        ["preset.delete.tip"] = ("删除这个方案（可撤销）", "Delete this preset (can be undone)", "このプリセットを削除（元に戻せます）"),
+        ["preset.deleted"] = ("已删除：{0}", "Deleted: {0}", "削除しました: {0}"),
+        ["preset.undo"] = ("撤销", "Undo", "元に戻す"),
+        ["preset.save.title"] = ("把当前过滤保存为方案：", "Save the current filter as a preset:", "現在のフィルターをプリセットとして保存："),
+        ["preset.name.hint"] = ("方案名称", "Preset name", "プリセット名"),
+        ["preset.save"] = ("保存", "Save", "保存"),
+        ["preset.overwrite"] = ("覆盖", "Overwrite", "上書き"),
+        ["preset.saved"] = ("已保存过滤方案：{0}", "Saved filter preset: {0}", "フィルタープリセットを保存しました: {0}"),
+        ["preset.full"] = (
+            "方案数量已达上限（{0} 个），请先删除不用的方案。",
+            "The preset limit ({0}) is reached. Delete a preset you no longer need first.",
+            "プリセット数が上限（{0} 個）に達しました。不要なプリセットを先に削除してください。"),
+        ["preset.desc.none"] = ("无过滤条件（显示全部）", "No filter (show everything)", "フィルターなし（すべて表示）"),
+        ["preset.desc.sendOnly"] = ("仅发送", "Sent only", "送信のみ"),
+        ["preset.desc.recvOnly"] = ("仅接收", "Received only", "受信のみ"),
+        ["preset.desc.nothing"] = ("不显示任何包", "Shows no packets", "パケットを表示しません"),
+        ["preset.desc.channels"] = ("通道：{0}", "Channels: {0}", "チャンネル: {0}"),
+        ["preset.default.heartbeat"] = ("隐藏心跳包", "Hide heartbeats", "ハートビートを隠す"),
+
+        // ---- 设置窗口：MCP
+        ["mcp.section.service"] = ("MCP 服务", "MCP server", "MCP サーバー"),
+        ["mcp.enable"] = ("启用 MCP 服务", "Enable the MCP server", "MCP サーバーを有効にする"),
+        ["mcp.enable.desc"] = (
+            "让 AI 客户端（Claude Code、Codex 等）通过 MCP 读取并分析本插件抓到的包。默认关闭；只监听本机 127.0.0.1，其他设备无法连接。主窗口关着时也会继续记录。",
+            "Lets AI clients (Claude Code, Codex, ...) read and analyse the packets captured by this plugin over MCP. Off by default; it only listens on 127.0.0.1, so other devices cannot connect. Packets keep being recorded while the main window is closed.",
+            "AI クライアント（Claude Code、Codex など）が MCP 経由でこのプラグインのキャプチャ内容を読み取り、解析できるようにします。既定ではオフです。127.0.0.1 のみで待ち受けるため、他の端末からは接続できません。メインウィンドウを閉じていても記録は続きます。"),
+        ["mcp.status.running"] = ("运行中：{0}", "Running: {0}", "実行中: {0}"),
+        ["mcp.status.stats"] = ("{0} 个工具，已处理 {1} 个请求", "{0} tools, {1} requests handled", "ツール {0} 個、処理済みリクエスト {1} 件"),
+        ["mcp.status.stopped"] = ("未运行", "Not running", "停止中"),
+        ["mcp.status.failed"] = ("启动失败：{0}", "Failed to start: {0}", "起動に失敗しました: {0}"),
+        ["mcp.status.failed.hint"] = (
+            "端口可能已被占用，请换一个端口。",
+            "The port may already be in use. Try another port.",
+            "ポートが既に使用されている可能性があります。別のポートをお試しください。"),
+        ["mcp.port"] = ("端口", "Port", "ポート"),
+        ["mcp.port.desc"] = (
+            "范围 1024–65535，默认 18778。DalamudMCP 默认使用 18777，两者不能相同。修改后服务会自动重启。",
+            "1024–65535, default 18778. DalamudMCP uses 18777 by default; the two must differ. The server restarts when this changes.",
+            "1024〜65535、既定値は 18778 です。DalamudMCP の既定値は 18777 なので、同じ番号にはできません。変更するとサーバーが再起動します。"),
+        ["mcp.token"] = ("访问令牌", "Access token", "アクセストークン"),
+        ["mcp.token.hint"] = ("留空则不验证", "Empty = no authentication", "空欄の場合は認証なし"),
+        ["mcp.token.generate"] = ("生成随机令牌", "Generate a random token", "ランダムなトークンを生成"),
+        ["mcp.token.show"] = ("显示", "Show", "表示"),
+        ["mcp.token.hide"] = ("隐藏", "Hide", "非表示"),
+        ["mcp.token.desc"] = (
+            "可选。设置后，客户端必须带上请求头 Authorization: Bearer <令牌> 才能访问。这台电脑上的任何程序都能连到这个端口，如果有不信任的程序，建议设置令牌。",
+            "Optional. When set, clients must send the header Authorization: Bearer <token>. Any program on this computer can reach the port, so set a token if you run software you do not trust.",
+            "任意です。設定すると、クライアントは Authorization: Bearer <トークン> ヘッダーを送る必要があります。この PC 上のどのプログラムからもこのポートに接続できるため、信頼できないソフトがある場合は設定をおすすめします。"),
+        ["mcp.section.client"] = ("连接 AI 客户端", "Connect an AI client", "AI クライアントの接続"),
+        ["mcp.client.desc"] = (
+            "传输方式为 Streamable HTTP。把下面的地址或配置加到客户端里即可。设置了令牌时，复制的命令和配置里会包含令牌。",
+            "The transport is Streamable HTTP. Add the URL or the config below to your client. If a token is set, the copied command and config contain it.",
+            "転送方式は Streamable HTTP です。下の URL または設定をクライアントに追加してください。トークンを設定している場合、コピーされるコマンドと設定にトークンが含まれます。"),
+        ["mcp.copy.url"] = ("复制地址", "Copy URL", "URL をコピー"),
+        ["mcp.copy.claude"] = ("复制 Claude Code 命令", "Copy Claude Code command", "Claude Code コマンドをコピー"),
+        ["mcp.copy.json"] = ("复制 JSON 配置", "Copy JSON config", "JSON 設定をコピー"),
+        ["mcp.copied"] = ("已复制到剪贴板", "Copied to clipboard", "クリップボードにコピーしました"),
+        ["mcp.section.pair"] = ("搭配 DalamudMCP", "Using it with DalamudMCP", "DalamudMCP との併用"),
+        ["mcp.pair.desc"] = (
+            "DalamudMCP 负责读取游戏状态和界面、执行操作，本插件负责抓包和解析。在 AI 客户端里同时添加这两个 MCP 服务，AI 就能「做一个操作，再看它产生了哪些包」。",
+            "DalamudMCP reads game state and UI and performs actions; this plugin captures and decodes packets. Add both MCP servers to your AI client and it can perform an action, then see which packets it produced.",
+            "DalamudMCP はゲーム状態や UI の読み取りと操作を、このプラグインはパケットのキャプチャと解析を担当します。両方の MCP サーバーを AI クライアントに追加すると、AI が「操作を行い、それで発生したパケットを確認する」ことができます。"),
+        ["mcp.pair.ipc"] = ("IPC 端点：{0}", "IPC endpoint: {0}", "IPC エンドポイント: {0}"),
+        ["mcp.pair.ipc.desc"] = (
+            "只连接了 DalamudMCP 的客户端，也可以用它的 call_plugin_ipc 通过这个端点调用本插件的工具（需要在 DalamudMCP 里允许变更类工具）。启用 MCP 服务后这个端点才存在。",
+            "A client that is only connected to DalamudMCP can still call this plugin's tools through this endpoint with its call_plugin_ipc tool (mutating tools must be allowed in DalamudMCP). The endpoint only exists while the MCP server is enabled.",
+            "DalamudMCP にだけ接続しているクライアントも、その call_plugin_ipc ツールでこのエンドポイントを通じて本プラグインのツールを呼び出せます（DalamudMCP 側で変更系ツールの許可が必要です）。このエンドポイントは MCP サーバーが有効な間だけ存在します。"),
+        ["mcp.pair.guide"] = ("使用说明", "Usage guide", "使い方ガイド"),
+        ["mcp.section.safety"] = ("安全说明", "Safety", "安全性について"),
+        ["mcp.safety.desc"] = (
+            "MCP 工具只读取已经抓到的包，不会构造、修改或发送任何包。会改变状态的只有三项：暂停 / 恢复抓包、新建会话、在主窗口里定位某个包。抓到的包里可能含有角色名、聊天内容等信息，这些内容会交给你连接的 AI 客户端。",
+            "The MCP tools only read packets that were already captured. They never build, modify or send packets. Only three tools change anything: pause / resume capture, start a new session, and select a packet in the main window. Captured packets may contain character names, chat text and similar data, which is handed to the AI client you connect.",
+            "MCP ツールはキャプチャ済みのパケットを読み取るだけで、パケットの作成・変更・送信は一切行いません。状態を変えるのは、キャプチャの一時停止 / 再開、新しいセッションの開始、メインウィンドウでのパケット選択の 3 つだけです。キャプチャしたパケットにはキャラクター名やチャット内容などが含まれることがあり、それらは接続した AI クライアントに渡されます。"),
 
         // ---- 设置窗口
         ["settings.tab.general"] = ("常规", "General", "一般"),

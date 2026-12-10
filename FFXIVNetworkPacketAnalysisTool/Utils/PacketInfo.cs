@@ -44,6 +44,9 @@ namespace FFXIVNetworkPacketAnalysisTool.Utils
 
         public PacketChannel Channel { get; set; } = PacketChannel.Zone;
 
+        /// <summary>入库时分配的递增序号（跨会话唯一），MCP 用它做游标和引用。</summary>
+        public long Id { get; set; }
+
         public long SessionId { get; set; }
         public DateTime Timestamp { get; set; }
         public PacketDirection Direction { get; set; }

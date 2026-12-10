@@ -43,7 +43,8 @@ public sealed class Plugin : IDalamudPlugin
 
     public readonly WindowSystem WindowSystem = new("FFXIVNetworkPacketAnalysisTool");
     private ConfigWindow ConfigWindow { get; init; }
-    private MainWindow MainWindow { get; init; }
+    internal MainWindow MainWindow { get; init; }
+    internal Mcp.McpService? Mcp { get; private set; }
 
     private OnlineOpcode onlineOpcode;
     public static Lumina.GameData LuminaGameData => DataManager.GameData;
@@ -89,6 +90,8 @@ public sealed class Plugin : IDalamudPlugin
             onlineOpcode.Run();
 
             MyNetRe = new NetRe(Configuration);
+
+            Mcp = new Mcp.McpService(this);
         }
         catch
         {
@@ -104,6 +107,9 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw -= DrawUI;
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUI;
         PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUI;
+
+        Mcp?.Dispose();
+        Mcp = null;
 
         WindowSystem.RemoveAllWindows();
 
