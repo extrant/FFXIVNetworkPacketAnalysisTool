@@ -317,17 +317,21 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     }
 
     /// <summary>
-    /// 动作发送（目标）
+    /// 动作发送（目标）。CN 2026.11.25 布局与 Kawari/Alexander 的 ActionRequest 一致，已用抓包核对：
+    /// 宝石兽召唤 25798 → 0x00 = C6 64 00 00，0x05 = 1（技能），0x06 为客户端请求序号（连续两次 0x156、0x157，
+    /// 与随后 ActionEffect1 的 SourceSequence 相同）。
     /// </summary>
     [StructLayout(LayoutKind.Explicit, Size = 0x20)]
     public struct UP_ActionSend
     {
-        [FieldOffset(0x0)] public byte cast_buff;
-        [FieldOffset(0x1)] public byte action_kind;
-        [FieldOffset(0x4)] public uint action_id;
-        [FieldOffset(0x8)] public ushort request_id;
-        [FieldOffset(0xA)] public ushort facing;
-        [FieldOffset(0xC)] public ushort target_facing;
+        [FieldOffset(0x0)] public uint action_id;
+        [FieldOffset(0x4)] public byte unk1;
+        [FieldOffset(0x5)] public byte action_kind;
+        [FieldOffset(0x6)] public ushort request_id;
+        [FieldOffset(0x8)] public ushort facing;
+        [FieldOffset(0xA)] public ushort target_facing;
+        [FieldOffset(0xC)] public ushort unk3;
+        [FieldOffset(0xE)] public ushort unk4;
         [FieldOffset(0x10)] public ulong target_id;
         [FieldOffset(0x18)] public uint arg;
     }
