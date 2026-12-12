@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
@@ -58,12 +59,7 @@ public sealed class OnlineOpcode
 
     public void Run()
     {
-        string gameVersion;
-        unsafe
-        {
-            gameVersion = Framework.Framework.Instance()->GameVersionString;
-        }
-
+        var gameVersion = ReadGameVersion();
         _configuration.GameVersion = gameVersion;
 
         // 本地解析结果来自当前游戏二进制，与版本一致；只解析一次，在线 / 兜底两条路径共用。
@@ -79,6 +75,38 @@ public sealed class OnlineOpcode
 
         // 2. 后台拉取在线表，成功后整体替换。
         _ = Task.Run(() => LoadOnlineAsync(gameVersion, parsedDownOpcodes));
+    }
+
+    // 插件随游戏启动加载时，Framework 的版本字符串可能还是空的；这时读游戏目录下的 ffxivgame.ver（同一个版本号）。
+    private static string ReadGameVersion()
+    {
+        string gameVersion;
+        unsafe
+        {
+            var framework = Framework.Framework.Instance();
+            gameVersion = framework == null ? string.Empty : framework->GameVersionString;
+        }
+
+        if (!string.IsNullOrWhiteSpace(gameVersion))
+            return gameVersion;
+
+        try
+        {
+            var gameDirectory = Path.GetDirectoryName(Environment.ProcessPath);
+            var versionFile = gameDirectory == null ? null : Path.Combine(gameDirectory, "ffxivgame.ver");
+            if (versionFile != null && File.Exists(versionFile))
+            {
+                var fileVersion = File.ReadAllText(versionFile).Trim();
+                Plugin.Log.Info($"[OnlineOpcode] Framework game version is empty; using {versionFile}: {fileVersion}.");
+                return fileVersion;
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning($"[OnlineOpcode] Could not read ffxivgame.ver: {ex.Message}");
+        }
+
+        return gameVersion ?? string.Empty;
     }
 
     private void ApplyFallback(string gameVersion, Dictionary<int, string> parsedDownOpcodes, bool parserOk)

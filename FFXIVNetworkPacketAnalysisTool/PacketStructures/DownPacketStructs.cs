@@ -459,10 +459,14 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     /// <summary>
     /// Actor量表包结构体（职业特殊量表）
     /// </summary>
+    /// 布局与 Kawari/Alexander 的 ActorGauge 一致：ClassJobId、1 字节填充、8 字节职业量谱数据（客户端 ActorGauge.Payload）、6 字节填充。
+    /// 抓包核对（CN 2026.11.25）：ClassJobId 为当前职业（PLD 19 / WAR 21 / DRK 32 / GNB 37），0x01 恒为 0。
     [StructLayout(LayoutKind.Explicit, Size = 0x10)]
     public unsafe struct DOWN_ActorGauge
     {
         [FieldOffset(0x00)] public fixed byte Buffer[16];
+        [FieldOffset(0x00)] public byte ClassJobId;
+        [FieldOffset(0x02)] public ulong Payload;
     }
 
     /// <summary>
@@ -500,6 +504,7 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
         [FieldOffset(0x08)] public uint CurrentHp;
         [FieldOffset(0x0C)] public uint MaxHp;
         [FieldOffset(0x10)] public ushort CurrentMp;
+        [FieldOffset(0x12)] public byte TargetIndex;
         [FieldOffset(0x13)] public byte ClassJob;
         [FieldOffset(0x14)] public byte Shield;
         [FieldOffset(0x15)] public byte StatusCount;
@@ -527,29 +532,15 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
     }
 
     /// <summary>
-    /// 效果结果包结构体
-    /// Python 中定义为可变长度，最多支持 16 个结果条目
-    /// 实际大小: 0x04 (header) + 16 * 0x58 (results) = 0x584
+    /// 效果结果包结构体（单目标，CN 2026.11.25 opcode 0x025D，载荷 0x60）。
+    /// 布局与 Kawari/Alexander 的 EffectResult 一致：Count + 1 个 0x58 结果条目 + 4 字节填充；
+    /// 抓包里 Count 恒为 1，载荷长度恒为 96。多目标版本是 EffectResult4/8/16，另有 opcode。
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 0x584)]
-    public unsafe struct DOWN_EffectResult
+    [StructLayout(LayoutKind.Explicit, Size = 0x60)]
+    public struct DOWN_EffectResult
     {
-        [FieldOffset(0x00)] public byte Count;
-        [FieldOffset(0x04)] public fixed byte Results[1408]; // 16 个 EffectResultEntry (16 * 0x58 = 0x580)
-
-        /// <summary>
-        /// 获取指定索引的 EffectResultEntry（需要手动解析 fixed byte 数组）
-        /// </summary>
-        public EffectResultEntry GetResult(int index)
-        {
-            if (index < 0 || index >= Count)
-                throw new System.IndexOutOfRangeException();
-
-            fixed (byte* ptr = Results)
-            {
-                return ((EffectResultEntry*)(ptr + index * 0x58))[0];
-            }
-        }
+        [FieldOffset(0x00)] public uint Count;
+        [FieldOffset(0x04)] public EffectResultEntry Result;
     }
 
     /// <summary>
@@ -781,5 +772,133 @@ namespace FFXIVNetworkPacketAnalysisTool.PacketStructures
             return val < 5 ? val : -1; // C# 中 int? 或用 -1 代表 None 更安全
         }
     }
+    /// <summary>
+    /// 仇恨列表条目（UpdateHater / UpdateHate 共用）。
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 0x08)]
+    public struct HateEntry
+    {
+        [FieldOffset(0x00)] public uint ActorId;
+        [FieldOffset(0x04)] public byte Enmity; // 百分比 0..100
+    }
+
+    /// <summary>
+    /// 自身状态列表（CN 2026.11.25 opcode 0x0393，载荷 0x180）。布局与 Kawari/Alexander 的 StatusEffectList 一致。
+    /// 30 个 Status 的 BuffId 被加扰（按会话 baseKey 相加），由 PacketUnscrambler 按包名 StatusEffectList 还原。
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 0x180)]
+    public struct DOWN_StatusEffectList
+    {
+        [FieldOffset(0x00)] public byte ClassJobId;
+        [FieldOffset(0x01)] public byte Level;
+        [FieldOffset(0x04)] public uint Hp;
+        [FieldOffset(0x08)] public uint MaxHp;
+        [FieldOffset(0x0C)] public ushort Mp;
+        [FieldOffset(0x0E)] public ushort MaxMp;
+        [FieldOffset(0x10)] public ushort Shield;
+        [FieldOffset(0x14)] public Status Status0;
+        [FieldOffset(0x20)] public Status Status1;
+        [FieldOffset(0x2C)] public Status Status2;
+        [FieldOffset(0x38)] public Status Status3;
+        [FieldOffset(0x44)] public Status Status4;
+        [FieldOffset(0x50)] public Status Status5;
+        [FieldOffset(0x5C)] public Status Status6;
+        [FieldOffset(0x68)] public Status Status7;
+        [FieldOffset(0x74)] public Status Status8;
+        [FieldOffset(0x80)] public Status Status9;
+        [FieldOffset(0x8C)] public Status Status10;
+        [FieldOffset(0x98)] public Status Status11;
+        [FieldOffset(0xA4)] public Status Status12;
+        [FieldOffset(0xB0)] public Status Status13;
+        [FieldOffset(0xBC)] public Status Status14;
+        [FieldOffset(0xC8)] public Status Status15;
+        [FieldOffset(0xD4)] public Status Status16;
+        [FieldOffset(0xE0)] public Status Status17;
+        [FieldOffset(0xEC)] public Status Status18;
+        [FieldOffset(0xF8)] public Status Status19;
+        [FieldOffset(0x104)] public Status Status20;
+        [FieldOffset(0x110)] public Status Status21;
+        [FieldOffset(0x11C)] public Status Status22;
+        [FieldOffset(0x128)] public Status Status23;
+        [FieldOffset(0x134)] public Status Status24;
+        [FieldOffset(0x140)] public Status Status25;
+        [FieldOffset(0x14C)] public Status Status26;
+        [FieldOffset(0x158)] public Status Status27;
+        [FieldOffset(0x164)] public Status Status28;
+        [FieldOffset(0x170)] public Status Status29;
+    }
+
+    /// <summary>
+    /// 简化效果结果（CN 2026.11.25 opcode 0x0126，载荷 0x18）。布局与 Kawari/Alexander 的 EffectResultBasic 一致，Unk 字段含义未确认。
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 0x18)]
+    public struct DOWN_EffectResultBasic
+    {
+        [FieldOffset(0x00)] public uint Unk1;
+        [FieldOffset(0x04)] public uint Unk2;
+        [FieldOffset(0x08)] public uint TargetId;
+        [FieldOffset(0x0C)] public uint CurrentHp;
+        [FieldOffset(0x10)] public uint Unk3;
+        [FieldOffset(0x14)] public uint Unk4;
+    }
+
+    /// <summary>
+    /// 敌人对自己的仇恨列表（Kawari: HaterList；CN 2026.11.25 opcode 0x0120，载荷 0x108）：Count + 32 个条目 + 4 字节填充。
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 0x108)]
+    public struct DOWN_UpdateHater
+    {
+        [FieldOffset(0x00)] public byte Count;
+        [FieldOffset(0x04)] public HateEntry Entry0;
+        [FieldOffset(0x0C)] public HateEntry Entry1;
+        [FieldOffset(0x14)] public HateEntry Entry2;
+        [FieldOffset(0x1C)] public HateEntry Entry3;
+        [FieldOffset(0x24)] public HateEntry Entry4;
+        [FieldOffset(0x2C)] public HateEntry Entry5;
+        [FieldOffset(0x34)] public HateEntry Entry6;
+        [FieldOffset(0x3C)] public HateEntry Entry7;
+        [FieldOffset(0x44)] public HateEntry Entry8;
+        [FieldOffset(0x4C)] public HateEntry Entry9;
+        [FieldOffset(0x54)] public HateEntry Entry10;
+        [FieldOffset(0x5C)] public HateEntry Entry11;
+        [FieldOffset(0x64)] public HateEntry Entry12;
+        [FieldOffset(0x6C)] public HateEntry Entry13;
+        [FieldOffset(0x74)] public HateEntry Entry14;
+        [FieldOffset(0x7C)] public HateEntry Entry15;
+        [FieldOffset(0x84)] public HateEntry Entry16;
+        [FieldOffset(0x8C)] public HateEntry Entry17;
+        [FieldOffset(0x94)] public HateEntry Entry18;
+        [FieldOffset(0x9C)] public HateEntry Entry19;
+        [FieldOffset(0xA4)] public HateEntry Entry20;
+        [FieldOffset(0xAC)] public HateEntry Entry21;
+        [FieldOffset(0xB4)] public HateEntry Entry22;
+        [FieldOffset(0xBC)] public HateEntry Entry23;
+        [FieldOffset(0xC4)] public HateEntry Entry24;
+        [FieldOffset(0xCC)] public HateEntry Entry25;
+        [FieldOffset(0xD4)] public HateEntry Entry26;
+        [FieldOffset(0xDC)] public HateEntry Entry27;
+        [FieldOffset(0xE4)] public HateEntry Entry28;
+        [FieldOffset(0xEC)] public HateEntry Entry29;
+        [FieldOffset(0xF4)] public HateEntry Entry30;
+        [FieldOffset(0xFC)] public HateEntry Entry31;
+    }
+
+    /// <summary>
+    /// 当前目标的仇恨列表（Kawari: EnmityList；CN 2026.11.25 opcode 0x02FA，载荷 0x48）：Count + 8 个条目 + 4 字节填充。
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 0x48)]
+    public struct DOWN_UpdateHate
+    {
+        [FieldOffset(0x00)] public byte Count;
+        [FieldOffset(0x04)] public HateEntry Entry0;
+        [FieldOffset(0x0C)] public HateEntry Entry1;
+        [FieldOffset(0x14)] public HateEntry Entry2;
+        [FieldOffset(0x1C)] public HateEntry Entry3;
+        [FieldOffset(0x24)] public HateEntry Entry4;
+        [FieldOffset(0x2C)] public HateEntry Entry5;
+        [FieldOffset(0x34)] public HateEntry Entry6;
+        [FieldOffset(0x3C)] public HateEntry Entry7;
+    }
+
     // 在这里添加更多 DOWN 包结构体
 }
